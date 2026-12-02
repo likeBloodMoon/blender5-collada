@@ -13,9 +13,13 @@ Collada (`.dae`) import and export for Blender 5.0 and later, ported from Blende
 [![License: GPL v3+](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
 
 <img src="docs/images/beamng_covet_pbr.jpg" alt="BeamNG Covet imported from covet.zip in Blender" width="820">
+
 <sub>Covet DXi_M imported straight from the game's <code>covet.zip</code>: factory paint, layered materials, glass and lights (BeamNG Full PBR, 1.5.6). Rendered in EEVEE.</sub>
+
 https://github.com/user-attachments/assets/4ad93814-bf6a-4862-8e00-83a6abde00a3
+
 <sub>ETK800 imported from etk800.zip with the 854_190d_A config. Renders: EEVEE.</sub>
+
 [Install](#install) · [Features](#features) · [Benchmarks](#benchmarks-and-tests) · [BeamNG](#beamng-drive) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
 </div>
