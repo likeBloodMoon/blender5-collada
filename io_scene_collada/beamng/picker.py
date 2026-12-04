@@ -32,6 +32,7 @@ from .source import (
     ModelFileEntry,
     VehicleSource,
     load_vehicle_source,
+    read_zip_entry_bounded,
 )
 
 # Module-level references required by Blender for dynamic EnumProperty callbacks (spec 6.2)
@@ -238,6 +239,7 @@ def _import_single_model_from_source(
                 sharp_edges_from_normals=base_dae_settings.sharp_edges_from_normals if base_dae_settings else False,
                 sharp_angle_threshold=base_dae_settings.sharp_angle_threshold if base_dae_settings else math.radians(1.0),
                 archive_mode="MAIN",
+                double_sided_faces=base_dae_settings.double_sided_faces if base_dae_settings else "KEEP",
                 node_filter=node_filter,
                 archive_entry_filter=[entry_path],
                 find_chains=base_dae_settings.find_chains if base_dae_settings else False,
@@ -256,6 +258,7 @@ def _import_single_model_from_source(
                 sharp_edges_from_normals=base_dae_settings.sharp_edges_from_normals if base_dae_settings else False,
                 sharp_angle_threshold=base_dae_settings.sharp_angle_threshold if base_dae_settings else math.radians(1.0),
                 archive_mode="MAIN",
+                double_sided_faces=base_dae_settings.double_sided_faces if base_dae_settings else "KEEP",
                 node_filter=node_filter,
                 find_chains=base_dae_settings.find_chains if base_dae_settings else False,
                 auto_connect=base_dae_settings.auto_connect if base_dae_settings else False,
@@ -279,8 +282,12 @@ def _import_single_model_from_source(
         if orig_name is None:
             errors_out.append(f"CDAE entry '{entry_path}' not found in '{os.path.basename(src.path)}'")
             return False, [], {}, []
-        with zipfile.ZipFile(src.path, "r") as zf:
-            cdae_bytes = zf.read(orig_name)
+        try:
+            with zipfile.ZipFile(src.path, "r") as zf:
+                cdae_bytes = read_zip_entry_bounded(zf, orig_name)
+        except ValueError as exc:
+            errors_out.append(str(exc))
+            return False, [], {}, []
     else:
         disk_fp = src.disk_paths.get(entry_path) or entry_path
 
@@ -291,6 +298,7 @@ def _import_single_model_from_source(
         normals_mode=base_cdae_settings.normals_mode if base_cdae_settings else "EXACT",
         merge_distance=base_cdae_settings.merge_distance if base_cdae_settings else 1e-5,
         sharp_angle_threshold=base_cdae_settings.sharp_angle_threshold if base_cdae_settings else math.radians(1.0),
+        double_sided_faces=base_cdae_settings.double_sided_faces if base_cdae_settings else "KEEP",
         node_filter=node_filter,
         cdae_bytes=cdae_bytes,
         deselect_existing=False,
@@ -302,6 +310,20 @@ def _import_single_model_from_source(
     warnings_out.extend(cimp.warnings)
     errors_out.extend(cimp.errors)
     return ok, list(cimp.imported_mesh_objects), dict(cimp.imported_objects_by_node_name), list(cimp.root_objects)
+
+
+def _collapse_warnings(raw_warnings: list[str], priority_first: list[str] | None = None) -> list[str]:
+    """Place priority failure warnings first and collapse duplicate lines as '<msg> (xN)' (#55)."""
+    ordered = list(priority_first or ()) + list(raw_warnings)
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for msg in ordered:
+        if msg not in counts:
+            counts[msg] = 1
+            order.append(msg)
+        else:
+            counts[msg] += 1
+    return [f"{m} (×{counts[m]})" if counts[m] > 1 else m for m in order]
 
 
 def _write_report_text_block(
@@ -550,11 +572,63 @@ def execute_beamng_import(
     veh_name = ce.vehicle or os.path.splitext(src_bname)[0]
     root_coll = bpy.data.collections.new(f"{veh_name} [{ce.name}]")
     active_coll.children.link(root_coll)
+    root_coll["beamng_vehicle"] = veh_name
+    root_coll["beamng_config"] = ce.name
+    root_coll["beamng_source_pc"] = ce.path
+    root_coll["beamng_source_path"] = src.path
+    root_coll["beamng_api_version"] = "1.6.0"
+
     sub_cache: dict[str, Any] = {}
     alt_sub_cache: dict[str, Any] = {}
+    part_by_slot_path = {p.slot_path: p for p in res.parts}
+    part_coll_cache: dict[tuple[str, str], Any] = {}
 
     def _get_needs_placement_coll():
         return _ensure_subcollection(root_coll, "Needs placement", sub_cache)
+
+    def _tag_part_collection(coll, p_info, spath: str) -> None:
+        coll["beamng_slot_path"] = spath
+        coll["beamng_part_name"] = p_info.name if p_info is not None else ""
+        coll["beamng_source_jbeam"] = p_info.file if p_info is not None else ""
+        coll["beamng_source_pc"] = ce.path
+        coll["beamng_config"] = ce.name
+        if p_info is not None and any(abs(c) > 1e-6 for c in p_info.node_offset):
+            coll["beamng_node_offset"] = list(p_info.node_offset)
+
+    def _get_part_collection(slot_path: str, *, under_needs_placement: bool = False):
+        """Return (and lazily create) a per-part collection nested by slot path under root_coll."""
+        bucket = "np" if under_needs_placement else "main"
+        base_root = _get_needs_placement_coll() if under_needs_placement else root_coll
+        key = (bucket, slot_path or "/")
+        cached = part_coll_cache.get(key)
+        if cached is not None:
+            return cached
+
+        # Build chain of ancestor slot paths: "/", "/slotA/", "/slotA/slotB/", ...
+        segs = [s for s in (slot_path or "/").split("/") if s]
+        parent_c = base_root
+        cur_path = "/"
+        for depth_i in range(len(segs) + 1):
+            if depth_i > 0:
+                cur_path = f"{cur_path}{segs[depth_i - 1]}/"
+            ck = (bucket, cur_path)
+            existing = part_coll_cache.get(ck)
+            if existing is not None:
+                parent_c = existing
+                continue
+            p_info = part_by_slot_path.get(cur_path)
+            if depth_i == 0 and not segs:
+                cname = p_info.name if p_info is not None else (veh_name or "main")
+            elif p_info is not None:
+                cname = p_info.name
+            else:
+                cname = segs[depth_i - 1]
+            c = bpy.data.collections.new(cname)
+            parent_c.children.link(c)
+            _tag_part_collection(c, p_info, cur_path)
+            part_coll_cache[ck] = c
+            parent_c = c
+        return parent_c
 
     def _get_alternatives_coll():
         c = _ensure_subcollection(root_coll, "Alternatives", sub_cache)
@@ -578,6 +652,8 @@ def execute_beamng_import(
         ob["beamng_slot_path"] = rm.slot_path if rm else ""
         ob["beamng_config"] = ce.name
         ob["beamng_source"] = source_str
+        if rm and any(abs(c) > 1e-6 for c in rm.node_offset):
+            ob["beamng_node_offset"] = list(rm.node_offset)
         if rm and (rm.needs_placement or rm.evaluated_modifiers or rm.modifiers):
             mods_payload = rm.evaluated_modifiers or rm.modifiers
             ob["beamng_modifiers"] = json.dumps(mods_payload, sort_keys=True)
@@ -606,6 +682,7 @@ def execute_beamng_import(
     imported_own_names: set[str] = set()
     imported_common_names: set[str] = set()
     groups_for_spread: list[tuple[list, list]] = []
+    priority_warnings: list[str] = []
 
     pbr_mode = beamng_materials == "PBR"
     pc_paints = list(ce.pc.paints) if ce.pc is not None else []
@@ -618,6 +695,8 @@ def execute_beamng_import(
         rename_uvs=pbr_mode,
         lights_mode=beamng_lights,
         resolved_part_names=[p.name for p in res.parts],
+        resolved_vars=res.resolved_vars,
+        resolved_components=res.resolved_components,
     ) as mat_ctx:
         if pbr_mode and not pc_paints and any(ce.default_paint_names):
             vinfo_obj = src.vehicles.get(ce.vehicle) if ce.vehicle else None
@@ -626,8 +705,8 @@ def execute_beamng_import(
                 vehicle_info_paints=vinfo_obj.info_paints if vinfo_obj is not None else None,
             )
         for m in own_models_to_import:
+            want_here = own_file_map.get(m.path, set()) - imported_own_names
             if beamng_parts_mode == "CONFIG":
-                want_here = own_file_map.get(m.path, set()) - imported_own_names
                 if not want_here:
                     continue
                 nf: set[str] | None = want_here
@@ -636,6 +715,7 @@ def execute_beamng_import(
             model_stem = os.path.splitext(m.path.rsplit("/", 1)[-1])[0] or veh_name
             model_coll = _ensure_subcollection(root_coll, model_stem, sub_cache)
 
+            err_before = len(errors)
             ok, mesh_obs, by_node, roots = _import_single_model_from_source(
                 context,
                 src,
@@ -650,6 +730,15 @@ def execute_beamng_import(
                 beamng_mat_ctx=mat_ctx,
             )
             if not ok:
+                reason = errors[err_before] if len(errors) > err_before else "import failed"
+                n_want = len(want_here)
+                priority_warnings.append(
+                    f"Could not import {m.path} ({n_want} mesh(es)): {reason}"
+                )
+                if len(model_coll.objects) == 0 and len(model_coll.children) == 0:
+                    root_coll.children.unlink(model_coll)
+                    bpy.data.collections.remove(model_coll)
+                    sub_cache.pop(model_stem, None)
                 continue
             if pbr_mode:
                 for ob in mesh_obs:
@@ -666,7 +755,13 @@ def execute_beamng_import(
                         if rm.is_alternative:
                             _move_object_to_collection(ob, _get_alternatives_coll())
                         elif rm.needs_placement:
-                            _move_object_to_collection(ob, _get_needs_placement_coll())
+                            _move_object_to_collection(
+                                ob, _get_part_collection(rm.slot_path, under_needs_placement=True)
+                            )
+                        else:
+                            _move_object_to_collection(
+                                ob, _get_part_collection(rm.slot_path, under_needs_placement=False)
+                            )
                     elif beamng_parts_mode == "CONFIG_PLUS_HIDDEN":
                         slot_info = part_slot_lookup.get(node_nm)
                         if slot_info is not None:
@@ -679,7 +774,7 @@ def execute_beamng_import(
                     else:
                         _tag_object(ob, rm, src_tag)
 
-            # Remove empty model sub-collection if every mesh moved into Needs placement / Alternatives
+            # Remove empty model sub-collection once meshes are filed into part collections
             if len(model_coll.objects) == 0 and len(model_coll.children) == 0:
                 root_coll.children.unlink(model_coll)
                 bpy.data.collections.remove(model_coll)
@@ -698,6 +793,7 @@ def execute_beamng_import(
                 if not want_here:
                     continue
                 np_coll = _get_needs_placement_coll()
+                err_before = len(errors)
                 ok, mesh_obs, by_node, roots = _import_single_model_from_source(
                     context,
                     common_src,
@@ -712,6 +808,10 @@ def execute_beamng_import(
                     beamng_mat_ctx=mat_ctx,
                 )
                 if not ok:
+                    reason = errors[err_before] if len(errors) > err_before else "import failed"
+                    priority_warnings.append(
+                        f"Could not import {com_entry} ({len(want_here)} mesh(es)): {reason}"
+                    )
                     continue
                 if pbr_mode:
                     for ob in mesh_obs:
@@ -725,6 +825,10 @@ def execute_beamng_import(
                         _tag_object(ob, rm, src_tag)
                         if rm is not None and rm.is_alternative:
                             _move_object_to_collection(ob, _get_alternatives_coll())
+                        elif rm is not None:
+                            _move_object_to_collection(
+                                ob, _get_part_collection(rm.slot_path, under_needs_placement=True)
+                            )
                         else:
                             _move_object_to_collection(ob, np_coll)
 
@@ -736,6 +840,27 @@ def execute_beamng_import(
 
     if spread_out and len(groups_for_spread) > 1:
         _spread_model_groups(context, groups_for_spread)
+
+    # Compare expected primary meshes against objects actually created (#55)
+    expected_primary = set(com_primary)
+    if explicit_models:
+        selected_paths_set = {m.path for m in own_models_to_import}
+        for path_k, mnames in own_file_map.items():
+            if path_k in selected_paths_set:
+                expected_primary.update(mnames & own_primary)
+    else:
+        expected_primary.update(own_primary)
+    unloaded_primary = sorted(expected_primary - (imported_own_names | imported_common_names))
+    if unloaded_primary and not priority_warnings:
+        preview = ", ".join(unloaded_primary[:5])
+        if len(unloaded_primary) > 5:
+            preview += f", ... (+{len(unloaded_primary) - 5} more)"
+        priority_warnings.append(
+            f"{len(unloaded_primary)} resolved mesh(es) failed to load: {preview}"
+        )
+
+    # Put load failures first and collapse repeated identical warning lines (#55)
+    warnings = _collapse_warnings(warnings, priority_warnings)
 
     total_imp = len(imported_own_names) + len(imported_common_names)
     if total_imp == 0 and len(root_coll.objects) == 0 and len(root_coll.children) == 0:
@@ -755,10 +880,11 @@ def execute_beamng_import(
         glass_fallbacks=glass_fallbacks,
     )
 
+    total_missing = len(res.missing_meshes) + len(unloaded_primary)
     summary = (
         f"{veh_name} {ce.name}: {len(res.parts)} parts, {total_imp} meshes "
         f"({len(imported_own_names)} {src_bname}, {len(imported_common_names)} common.zip), "
-        f"{len(res.missing_meshes)} missing"
+        f"{total_missing} missing"
     )
     if res.other_zip_meshes:
         summary += f", {len(res.other_zip_meshes)} in other vehicle zip(s)"
@@ -886,15 +1012,22 @@ def _update_model_ticks_for_config(op) -> None:
 
 
 def _on_vehicle_changed(self, context):
-    if not self.filepath or not os.path.exists(self.filepath):
+    global _SUPPRESS_PICKER_UPDATES
+    if _SUPPRESS_PICKER_UPDATES or not self.filepath or not os.path.exists(self.filepath):
         return
     src = load_vehicle_source(self.filepath, index_dae_nodes=False)
     default_ce = src.default_config_for_vehicle(self.vehicle_name)
-    self.config_path = default_ce.path if default_ce is not None else _NO_CONFIG_ID
+    _SUPPRESS_PICKER_UPDATES = True
+    try:
+        self.config_path = default_ce.path if default_ce is not None else _NO_CONFIG_ID
+    finally:
+        _SUPPRESS_PICKER_UPDATES = False
     _update_model_ticks_for_config(self)
 
 
 def _on_config_or_mode_changed(self, context):
+    if _SUPPRESS_PICKER_UPDATES:
+        return
     _update_model_ticks_for_config(self)
 
 
@@ -908,16 +1041,21 @@ class WM_OT_collada_beamng_select_models(bpy.types.Operator):
     select_all: BoolProperty(default=True)
 
     def execute(self, context):
+        global _ACTIVE_PICKER_OP
         op = _ACTIVE_PICKER_OP
         if op is not None:
-            flt = op.model_filter.strip().lower()
-            for it in op.models:
-                if not flt or flt in it.path.lower() or flt in it.display_name.lower():
-                    it.selected = self.select_all
+            try:
+                flt = op.model_filter.strip().lower()
+                for it in op.models:
+                    if not flt or flt in it.path.lower() or flt in it.display_name.lower():
+                        it.selected = self.select_all
+            except ReferenceError:
+                _ACTIVE_PICKER_OP = None
         return {"FINISHED"}
 
 
 _ACTIVE_PICKER_OP: Any = None
+_SUPPRESS_PICKER_UPDATES: bool = False
 
 
 class WM_OT_collada_beamng_picker(bpy.types.Operator):
@@ -936,6 +1074,7 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
     fast_exact_normals: BoolProperty(default=False, options={"HIDDEN"})
     sharp_edges_from_normals: BoolProperty(default=False, options={"HIDDEN"})
     sharp_angle_threshold: bpy.props.FloatProperty(default=math.radians(1.0), options={"HIDDEN"})
+    double_sided_faces: StringProperty(default="KEEP", options={"HIDDEN"})
     cdae_lod_mode: StringProperty(default="HIGHEST", options={"HIDDEN"})
     cdae_import_collision: BoolProperty(default=False, options={"HIDDEN"})
     cdae_normals_mode: StringProperty(default="EXACT", options={"HIDDEN"})
@@ -1039,7 +1178,7 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
             pass
 
     def invoke(self, context, event):
-        global _ACTIVE_PICKER_OP
+        global _ACTIVE_PICKER_OP, _SUPPRESS_PICKER_UPDATES
         _ACTIVE_PICKER_OP = self
 
         cdae_mode = bool(self.cdae_mode)
@@ -1065,38 +1204,42 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
 
         saved = self._load_saved_choices(context)
 
-        veh_keys = sorted(src.vehicles.keys(), key=str.lower)
-        if veh_keys:
-            if saved.get("vehicle_name") in veh_keys:
-                self.vehicle_name = saved["vehicle_name"]
-            else:
-                self.vehicle_name = veh_keys[0]
+        _SUPPRESS_PICKER_UPDATES = True
+        try:
+            veh_keys = sorted(src.vehicles.keys(), key=str.lower)
+            if veh_keys:
+                if saved.get("vehicle_name") in veh_keys:
+                    self.vehicle_name = saved["vehicle_name"]
+                else:
+                    self.vehicle_name = veh_keys[0]
 
-            default_ce = src.default_config_for_vehicle(self.vehicle_name)
-            valid_cfgs = {_NO_CONFIG_ID} | {c.path for c in src.vehicles[self.vehicle_name].configs}
-            if saved.get("config_path") in valid_cfgs:
-                self.config_path = saved["config_path"]
-            elif default_ce is not None:
-                self.config_path = default_ce.path
+                default_ce = src.default_config_for_vehicle(self.vehicle_name)
+                valid_cfgs = {_NO_CONFIG_ID} | {c.path for c in src.vehicles[self.vehicle_name].configs}
+                if saved.get("config_path") in valid_cfgs:
+                    self.config_path = saved["config_path"]
+                elif default_ce is not None:
+                    self.config_path = default_ce.path
+                else:
+                    self.config_path = _NO_CONFIG_ID
             else:
+                self.vehicle_name = "__NONE__"
                 self.config_path = _NO_CONFIG_ID
-        else:
-            self.vehicle_name = "__NONE__"
-            self.config_path = _NO_CONFIG_ID
 
-        if saved.get("parts_mode") in ("CONFIG", "CONFIG_PLUS_HIDDEN", "ALL"):
-            self.parts_mode = saved["parts_mode"]
-        else:
-            self.parts_mode = "CONFIG" if self.config_path != _NO_CONFIG_ID else "ALL"
+            if saved.get("parts_mode") in ("CONFIG", "CONFIG_PLUS_HIDDEN", "ALL"):
+                self.parts_mode = saved["parts_mode"]
+            else:
+                self.parts_mode = "CONFIG" if self.config_path != _NO_CONFIG_ID else "ALL"
 
-        if "use_common" in saved:
-            self.use_common = bool(saved["use_common"])
-        if "spread_out" in saved:
-            self.spread_out = bool(saved["spread_out"])
-        if saved.get("materials_mode") in ("PBR", "BASE_COLOR"):
-            self.materials_mode = saved["materials_mode"]
-        if saved.get("lights_mode") in ("OFF", "ON"):
-            self.lights_mode = saved["lights_mode"]
+            if "use_common" in saved:
+                self.use_common = bool(saved["use_common"])
+            if "spread_out" in saved:
+                self.spread_out = bool(saved["spread_out"])
+            if saved.get("materials_mode") in ("PBR", "BASE_COLOR"):
+                self.materials_mode = saved["materials_mode"]
+            if saved.get("lights_mode") in ("OFF", "ON"):
+                self.lights_mode = saved["lights_mode"]
+        finally:
+            _SUPPRESS_PICKER_UPDATES = False
 
         _update_model_ticks_for_config(self)
         if self.config_path == _NO_CONFIG_ID and isinstance(saved.get("selected_models"), list):
@@ -1105,6 +1248,11 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
                 it.selected = it.path in sel_set
 
         return context.window_manager.invoke_props_dialog(self, width=540)
+
+    def cancel(self, context):
+        global _ACTIVE_PICKER_OP
+        if _ACTIVE_PICKER_OP is self:
+            _ACTIVE_PICKER_OP = None
 
     def draw(self, context):
         layout = self.layout
@@ -1157,55 +1305,248 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
         layout.prop(self, "spread_out")
 
     def execute(self, context):
-        selected_list = [it.path for it in self.models if it.selected]
-        if len(self.models) > 0 and not selected_list:
-            self.report({"ERROR"}, "No models selected to import")
+        global _ACTIVE_PICKER_OP
+        try:
+            selected_list = [it.path for it in self.models if it.selected]
+            if len(self.models) > 0 and not selected_list:
+                self.report({"ERROR"}, "No models selected to import")
+                return {"CANCELLED"}
+            self._save_choices(context)
+            selected_paths = ";".join(selected_list)
+
+            base_dae = ImportSettings(
+                filepath=self.filepath,
+                import_units=self.import_units,
+                custom_normals=self.custom_normals,
+                fast_exact_normals=self.fast_exact_normals,
+                sharp_edges_from_normals=self.sharp_edges_from_normals,
+                sharp_angle_threshold=self.sharp_angle_threshold,
+                double_sided_faces=self.double_sided_faces,
+            )
+            base_cdae = CdaeImportSettings(
+                filepath=self.filepath,
+                lod_mode=self.cdae_lod_mode,
+                import_collision=self.cdae_import_collision,
+                normals_mode=self.cdae_normals_mode,
+                merge_distance=self.cdae_merge_distance,
+                sharp_angle_threshold=self.sharp_angle_threshold,
+                double_sided_faces=self.double_sided_faces,
+            )
+
+            ok, summary, warnings, errors = execute_beamng_import(
+                context,
+                filepath=self.filepath,
+                cdae_mode=bool(self.cdae_mode),
+                beamng_config="" if self.config_path == _NO_CONFIG_ID else self.config_path,
+                beamng_parts_mode=self.parts_mode,
+                archive_models=selected_paths,
+                use_common=bool(self.use_common),
+                spread_out=bool(self.spread_out),
+                beamng_materials=self.materials_mode,
+                beamng_lights=self.lights_mode,
+                base_dae_settings=base_dae,
+                base_cdae_settings=base_cdae,
+            )
+
+            from ..collada_utils import report_capped
+
+            report_capped(self, "WARNING", warnings)
+
+            if ok:
+                if summary:
+                    self.report({"INFO"}, summary)
+                return {"FINISHED"}
+            report_capped(self, "ERROR", errors, fallback="BeamNG archive import failed")
             return {"CANCELLED"}
-        self._save_choices(context)
-        selected_paths = ";".join(selected_list)
+        finally:
+            if _ACTIVE_PICKER_OP is self:
+                _ACTIVE_PICKER_OP = None
 
-        base_dae = ImportSettings(
-            filepath=self.filepath,
-            import_units=self.import_units,
-            custom_normals=self.custom_normals,
-            fast_exact_normals=self.fast_exact_normals,
-            sharp_edges_from_normals=self.sharp_edges_from_normals,
-            sharp_angle_threshold=self.sharp_angle_threshold,
-        )
-        base_cdae = CdaeImportSettings(
-            filepath=self.filepath,
-            lod_mode=self.cdae_lod_mode,
-            import_collision=self.cdae_import_collision,
-            normals_mode=self.cdae_normals_mode,
-            merge_distance=self.cdae_merge_distance,
-            sharp_angle_threshold=self.sharp_angle_threshold,
-        )
 
-        ok, summary, warnings, errors = execute_beamng_import(
-            context,
-            filepath=self.filepath,
-            cdae_mode=bool(self.cdae_mode),
-            beamng_config="" if self.config_path == _NO_CONFIG_ID else self.config_path,
-            beamng_parts_mode=self.parts_mode,
-            archive_models=selected_paths,
-            use_common=bool(self.use_common),
-            spread_out=bool(self.spread_out),
-            beamng_materials=self.materials_mode,
-            beamng_lights=self.lights_mode,
-            base_dae_settings=base_dae,
-            base_cdae_settings=base_cdae,
+class WM_OT_collada_beamng_import_part(bpy.types.Operator):
+    """Public API: import a single BeamNG part into a tagged part collection"""
+
+    bl_idname = "wm.collada_beamng_import_part"
+    bl_label = "Import BeamNG Part"
+    bl_options = {"UNDO"}
+
+    filepath: StringProperty(name="Vehicle Archive or Folder", default="")
+    part_name: StringProperty(name="Part Name", default="")
+    slot_path: StringProperty(name="Slot Path", default="/")
+    config_name: StringProperty(name="Config Name", default="")
+    source_pc: StringProperty(name="Source .pc", default="")
+    parent_collection: StringProperty(name="Parent Collection", default="")
+    cdae_mode: BoolProperty(name="Use .cdae", default=False)
+    use_common: BoolProperty(name="Use common.zip", default=True)
+    beamng_materials: EnumProperty(
+        name="BeamNG Materials",
+        items=(("PBR", "Full PBR", ""), ("BASE_COLOR", "Base color only", "")),
+        default="PBR",
+    )
+    beamng_lights: EnumProperty(
+        name="Lights",
+        items=(("OFF", "Off", ""), ("ON", "On", "")),
+        default="OFF",
+    )
+
+    def execute(self, context):
+        if not self.filepath or not os.path.exists(self.filepath):
+            self.report({"ERROR"}, "Vehicle source path does not exist")
+            return {"CANCELLED"}
+        if not self.part_name:
+            self.report({"ERROR"}, "No part_name specified")
+            return {"CANCELLED"}
+
+        cdae_mode = bool(self.cdae_mode)
+        src = load_vehicle_source(self.filepath, index_dae_nodes=not cdae_mode)
+        if cdae_mode:
+            src.ensure_cdae_nodes_indexed()
+        common_src = (
+            load_vehicle_source(src.common_path, index_dae_nodes=not cdae_mode)
+            if (self.use_common and src.common_path)
+            else None
         )
+        if common_src is not None and cdae_mode:
+            common_src.ensure_cdae_nodes_indexed()
+
+        part = src.part_index.parts.get(self.part_name)
+        from_common = False
+        if part is None and common_src is not None:
+            part = common_src.part_index.parts.get(self.part_name)
+            from_common = part is not None
+        if part is None:
+            self.report({"ERROR"}, f"Part '{self.part_name}' not found")
+            return {"CANCELLED"}
+
+        mesh_names = {m.mesh for m in part.meshes if not m.is_expr and m.mesh}
+        parent_coll = bpy.data.collections.get(self.parent_collection) if self.parent_collection else None
+        if parent_coll is None:
+            alc = context.view_layer.active_layer_collection
+            parent_coll = alc.collection if alc is not None else context.scene.collection
+
+        part_coll = bpy.data.collections.new(self.part_name)
+        parent_coll.children.link(part_coll)
+        part_coll["beamng_slot_path"] = self.slot_path or "/"
+        part_coll["beamng_part_name"] = part.name
+        part_coll["beamng_source_jbeam"] = part.file
+        part_coll["beamng_source_pc"] = self.source_pc
+        part_coll["beamng_config"] = self.config_name
+
+        if not mesh_names:
+            return {"FINISHED"}
+
+        warnings: list[str] = []
+        errors: list[str] = []
+        pbr_mode = self.beamng_materials == "PBR"
+        with BeamngMaterialContext(
+            src,
+            common_src,
+            pbr_mode=pbr_mode,
+            rename_uvs=pbr_mode,
+            lights_mode=self.beamng_lights,
+            resolved_part_names=[part.name],
+        ) as mat_ctx:
+            target_sources = [common_src, src] if from_common and common_src is not None else [src, common_src]
+            imported_names: set[str] = set()
+            for cur_src in target_sources:
+                if cur_src is None:
+                    continue
+                rem = mesh_names - imported_names
+                if not rem:
+                    break
+                fmap = cur_src.cdae_files_for_meshes(rem) if cdae_mode else cur_src.dae_files_for_meshes(rem)
+                for entry_path, want in fmap.items():
+                    ok, _obs, by_node, _roots = _import_single_model_from_source(
+                        context,
+                        cur_src,
+                        entry_path,
+                        part_coll,
+                        cdae_mode=cdae_mode,
+                        node_filter=want,
+                        base_dae_settings=None,
+                        base_cdae_settings=None,
+                        warnings_out=warnings,
+                        errors_out=errors,
+                        beamng_mat_ctx=mat_ctx,
+                    )
+                    if ok:
+                        if pbr_mode:
+                            for ob in _obs:
+                                apply_paint_properties_to_object(ob, [])
+                        src_tag = f"{os.path.basename(cur_src.path)}:{entry_path}"
+                        for nm, obs in by_node.items():
+                            imported_names.add(nm)
+                            for ob in obs:
+                                ob["beamng_part"] = part.name
+                                ob["beamng_slot_path"] = self.slot_path or "/"
+                                ob["beamng_config"] = self.config_name
+                                ob["beamng_source"] = src_tag
 
         from ..collada_utils import report_capped
 
-        report_capped(self, "WARNING", warnings)
+        report_capped(self, "WARNING", _collapse_warnings(warnings))
+        if errors and not any(part_coll.all_objects):
+            report_capped(self, "ERROR", errors)
+            return {"CANCELLED"}
+        return {"FINISHED"}
 
-        if ok:
-            if summary:
-                self.report({"INFO"}, summary)
-            return {"FINISHED"}
-        report_capped(self, "ERROR", errors, fallback="BeamNG archive import failed")
-        return {"CANCELLED"}
+
+class WM_OT_collada_beamng_remove_part(bpy.types.Operator):
+    """Public API: remove a BeamNG part collection (and children) matched by custom properties"""
+
+    bl_idname = "wm.collada_beamng_remove_part"
+    bl_label = "Remove BeamNG Part"
+    bl_options = {"UNDO"}
+
+    slot_path: StringProperty(name="Slot Path", default="")
+    part_name: StringProperty(name="Part Name", default="")
+    root_collection: StringProperty(name="Root Collection", default="")
+
+    def execute(self, context):
+        if not self.slot_path and not self.part_name:
+            self.report({"ERROR"}, "Specify slot_path or part_name")
+            return {"CANCELLED"}
+
+        roots = (
+            [bpy.data.collections[self.root_collection]]
+            if self.root_collection and self.root_collection in bpy.data.collections
+            else [context.scene.collection]
+        )
+
+        def _find_matches(parent):
+            matches = []
+            for ch in list(parent.children):
+                sp = str(ch.get("beamng_slot_path", ""))
+                pn = str(ch.get("beamng_part_name", ""))
+                sp_ok = (not self.slot_path) or (sp == self.slot_path)
+                pn_ok = (not self.part_name) or (pn == self.part_name)
+                if sp_ok and pn_ok and (sp or pn):
+                    matches.append((parent, ch))
+                else:
+                    matches.extend(_find_matches(ch))
+            return matches
+
+        def _delete_coll_tree(parent, coll):
+            for ch in list(coll.children):
+                _delete_coll_tree(coll, ch)
+            for ob in list(coll.objects):
+                coll.objects.unlink(ob)
+                if ob.users == 0:
+                    bpy.data.objects.remove(ob)
+            parent.children.unlink(coll)
+            if coll.users == 0:
+                bpy.data.collections.remove(coll)
+
+        removed = 0
+        for r in roots:
+            for parent, coll in _find_matches(r):
+                _delete_coll_tree(parent, coll)
+                removed += 1
+
+        if removed == 0:
+            self.report({"WARNING"}, "No matching BeamNG part collection found")
+            return {"CANCELLED"}
+        return {"FINISHED"}
 
 
 PICKER_CLASSES = (
@@ -1213,6 +1554,8 @@ PICKER_CLASSES = (
     COLLADA_UL_beamng_models,
     WM_OT_collada_beamng_select_models,
     WM_OT_collada_beamng_picker,
+    WM_OT_collada_beamng_import_part,
+    WM_OT_collada_beamng_remove_part,
 )
 
 

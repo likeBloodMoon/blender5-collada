@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["ExprError", "eval_mesh_expr", "eval_modifier_expr", "extract_string_literals"]
+__all__ = ["ExprError", "eval_mesh_expr", "eval_modifier_expr", "eval_string_expr", "extract_string_literals"]
 
 
 class ExprError(ValueError):
@@ -41,7 +41,7 @@ _TOK_RE = re.compile(
       (?P<STR>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")
     | (?P<NUM>(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)
     | (?P<OP>\.\.|==|~=|<=|>=|[+\-*/%<>()\[\].,])
-    | (?P<VAR>\$[A-Za-z_][A-Za-z0-9_]*)
+    | (?P<VAR>\$[A-Za-z0-9_]+)
     | (?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
     | (?P<BAD>.)
     )
@@ -108,6 +108,9 @@ class _ExprParser:
         src: str,
         vars_dict: dict[str, Any],
         components_dict: dict[str, Any],
+        *,
+        expand_random: bool = True,
+        eval_stack: frozenset[str] = frozenset(),
     ) -> None:
         self.tokens: list[tuple[str, str]] = []
         pos = 0
@@ -127,6 +130,8 @@ class _ExprParser:
         self.i = 0
         self.vars = vars_dict
         self.components = components_dict
+        self.expand_random = expand_random
+        self._eval_stack = eval_stack
 
     def _peek(self) -> tuple[str, str] | None:
         return self.tokens[self.i] if self.i < len(self.tokens) else None
@@ -148,35 +153,46 @@ class _ExprParser:
             raise ExprError(f"Trailing token {self._peek()[1]!r}")
         return val
 
-    def _parse_or(self) -> Any:
-        left = self._parse_and()
+    def _parse_or(self, active: bool = True) -> Any:
+        left = self._parse_and(active)
         while self._peek() == ("IDENT", "or"):
             self._consume()
-            right = self._parse_and()
+            rhs_active = active and (isinstance(left, _RandomCandidates) or not _lua_truthy(left))
+            right = self._parse_and(rhs_active)
+            if not active:
+                continue
+            if not rhs_active:
+                continue
             if isinstance(left, _RandomCandidates) or isinstance(right, _RandomCandidates):
                 left = self._combine_candidates(left, right, lambda a, b: a if _lua_truthy(a) else b)
             else:
                 left = left if _lua_truthy(left) else right
-        return left
+        return left if active else None
 
-    def _parse_and(self) -> Any:
-        left = self._parse_cmp()
+    def _parse_and(self, active: bool = True) -> Any:
+        left = self._parse_cmp(active)
         while self._peek() == ("IDENT", "and"):
             self._consume()
-            right = self._parse_cmp()
+            rhs_active = active and (isinstance(left, _RandomCandidates) or _lua_truthy(left))
+            right = self._parse_cmp(rhs_active)
+            if not active:
+                continue
+            if not rhs_active:
+                continue
             if isinstance(left, _RandomCandidates) or isinstance(right, _RandomCandidates):
                 left = self._combine_candidates(left, right, lambda a, b: b if _lua_truthy(a) else a)
             else:
                 left = right if _lua_truthy(left) else left
-        return left
+        return left if active else None
 
-    def _parse_cmp(self) -> Any:
-        left = self._parse_concat()
+    def _parse_cmp(self, active: bool = True) -> Any:
+        left = self._parse_concat(active)
         while (tok := self._peek()) is not None and tok[0] == "OP" and tok[1] in ("==", "~=", "<", ">", "<=", ">="):
             op = self._consume()[1]
-            right = self._parse_concat()
-            left = self._apply_cmp(op, left, right)
-        return left
+            right = self._parse_concat(active)
+            if active:
+                left = self._apply_cmp(op, left, right)
+        return left if active else None
 
     @staticmethod
     def _cmp_scalar(op: str, a: Any, b: Any) -> bool:
@@ -204,22 +220,26 @@ class _ExprParser:
             return self._combine_candidates(left, right, lambda a, b: self._cmp_scalar(op, a, b))
         return self._cmp_scalar(op, left, right)
 
-    def _parse_concat(self) -> Any:
-        left = self._parse_add()
+    def _parse_concat(self, active: bool = True) -> Any:
+        left = self._parse_add(active)
         while self._peek() == ("OP", ".."):
             self._consume()
-            right = self._parse_add()
+            right = self._parse_add(active)
+            if not active:
+                continue
             if isinstance(left, _RandomCandidates) or isinstance(right, _RandomCandidates):
                 left = self._combine_candidates(left, right, lambda a, b: _lua_to_str(a) + _lua_to_str(b))
             else:
                 left = _lua_to_str(left) + _lua_to_str(right)
-        return left
+        return left if active else None
 
-    def _parse_add(self) -> Any:
-        left = self._parse_mul()
+    def _parse_add(self, active: bool = True) -> Any:
+        left = self._parse_mul(active)
         while (tok := self._peek()) is not None and tok[0] == "OP" and tok[1] in ("+", "-"):
             op = self._consume()[1]
-            right = self._parse_mul()
+            right = self._parse_mul(active)
+            if not active:
+                continue
             if op == "+":
                 fn = lambda a, b: float(a) + float(b)  # noqa: E731
             else:
@@ -230,13 +250,15 @@ class _ExprParser:
                 if left is None or right is None:
                     raise ExprError(f"Arithmetic {op!r} on nil")
                 left = fn(left, right)
-        return left
+        return left if active else None
 
-    def _parse_mul(self) -> Any:
-        left = self._parse_unary()
+    def _parse_mul(self, active: bool = True) -> Any:
+        left = self._parse_unary(active)
         while (tok := self._peek()) is not None and tok[0] == "OP" and tok[1] in ("*", "/", "%"):
             op = self._consume()[1]
-            right = self._parse_unary()
+            right = self._parse_unary(active)
+            if not active:
+                continue
             if op == "*":
                 fn = lambda a, b: float(a) * float(b)  # noqa: E731
             elif op == "/":
@@ -249,19 +271,23 @@ class _ExprParser:
                 if left is None or right is None:
                     raise ExprError(f"Arithmetic {op!r} on nil")
                 left = fn(left, right)
-        return left
+        return left if active else None
 
-    def _parse_unary(self) -> Any:
+    def _parse_unary(self, active: bool = True) -> Any:
         tok = self._peek()
         if tok == ("IDENT", "not"):
             self._consume()
-            val = self._parse_unary()
+            val = self._parse_unary(active)
+            if not active:
+                return None
             if isinstance(val, _RandomCandidates):
                 return _RandomCandidates(tuple(not _lua_truthy(v) for v in val.values))  # type: ignore[arg-type]
             return not _lua_truthy(val)
         if tok == ("OP", "-"):
             self._consume()
-            val = self._parse_unary()
+            val = self._parse_unary(active)
+            if not active:
+                return None
             if isinstance(val, _RandomCandidates):
                 return _RandomCandidates(tuple(-float(v) for v in val.values))  # type: ignore[arg-type]
             if val is None:
@@ -269,48 +295,54 @@ class _ExprParser:
             return -float(val)
         if tok == ("OP", "+"):
             self._consume()
-            return self._parse_unary()
-        return self._parse_primary()
+            return self._parse_unary(active)
+        return self._parse_primary(active)
 
-    def _parse_primary(self) -> Any:
+    def _parse_primary(self, active: bool = True) -> Any:
         tok = self._peek()
         if tok is None:
             raise ExprError("Unexpected end of expression")
         kind, text = tok
         if kind == "STR":
             self._consume()
-            return _unescape_str(text)
+            return _unescape_str(text) if active else None
         if kind == "NUM":
             self._consume()
+            if not active:
+                return None
             return int(text) if text.isdigit() else float(text)
         if kind == "OP" and text == "(":
             self._consume()
-            val = self._parse_or()
+            val = self._parse_or(active)
             self._consume("OP", ")")
             return val
         if kind == "VAR":
             self._consume()
-            return self._resolve_var_chain(text)
+            return self._resolve_var_chain(text, active)
         if kind == "IDENT":
             self._consume()
             if text == "true":
-                return True
+                return True if active else None
             if text == "false":
-                return False
+                return False if active else None
             if text == "nil":
                 return None
             if self._peek() == ("OP", "("):
-                return self._parse_call(text)
+                return self._parse_call(text, active)
+            if not active:
+                return None
             raise ExprError(f"Unknown identifier {text!r}")
         raise ExprError(f"Unexpected token {text!r}")
 
-    def _resolve_var_chain(self, root_name: str) -> Any:
-        if root_name == "$components":
-            val: Any = self.components
-        else:
-            val = self.vars.get(root_name)
-            if val is None and root_name.startswith("$"):
-                val = self.vars.get(root_name[1:])
+    def _resolve_var_chain(self, root_name: str, active: bool = True) -> Any:
+        val: Any = None
+        if active:
+            if root_name == "$components":
+                val = self.components
+            else:
+                val = self.vars.get(root_name)
+                if val is None and root_name.startswith("$"):
+                    val = self.vars.get(root_name[1:])
         while True:
             tok = self._peek()
             if tok == ("OP", "."):
@@ -318,36 +350,59 @@ class _ExprParser:
                 attr_tok = self._consume()
                 if attr_tok[0] not in ("IDENT", "VAR"):
                     raise ExprError(f"Expected attribute name after '.', got {attr_tok[1]!r}")
-                key = attr_tok[1]
-                val = val.get(key) if isinstance(val, dict) else None
+                if active:
+                    val = val.get(attr_tok[1]) if isinstance(val, dict) else None
             elif tok == ("OP", "["):
                 self._consume()
-                idx = self._parse_or()
+                idx = self._parse_or(active)
                 self._consume("OP", "]")
-                if isinstance(val, dict):
-                    val = val.get(idx)
-                elif isinstance(val, list) and isinstance(idx, (int, float)):
-                    i1 = int(idx) - 1  # Lua 1-based indexing
-                    val = val[i1] if 0 <= i1 < len(val) else None
-                else:
-                    val = None
+                if active:
+                    if isinstance(val, dict):
+                        val = val.get(idx)
+                    elif isinstance(val, list) and isinstance(idx, (int, float)):
+                        i1 = int(idx) - 1  # Lua 1-based indexing
+                        val = val[i1] if 0 <= i1 < len(val) else None
+                    else:
+                        val = None
             else:
                 break
-        return val
+        if active and isinstance(val, str):
+            stripped = val.strip()
+            if stripped.startswith("$="):
+                if stripped in self._eval_stack or len(self._eval_stack) >= 8:
+                    return None
+                val = _ExprParser(
+                    _strip_expr_prefix(stripped),
+                    self.vars,
+                    self.components,
+                    expand_random=self.expand_random,
+                    eval_stack=self._eval_stack | {stripped},
+                ).parse()
+        return val if active else None
 
-    def _parse_call(self, func_name: str) -> Any:
+    def _parse_call(self, func_name: str, active: bool = True) -> Any:
         self._consume("OP", "(")
         args: list[Any] = []
         if self._peek() != ("OP", ")"):
             while True:
-                args.append(self._parse_or())
+                args.append(self._parse_or(active))
                 if self._peek() == ("OP", ","):
                     self._consume()
                     continue
                 break
         self._consume("OP", ")")
+        if not active:
+            return None
 
         if func_name == "random":
+            if not self.expand_random:
+                if len(args) == 0:
+                    return 0
+                if len(args) == 1:
+                    return 0
+                if len(args) == 2:
+                    return int(float(args[0]))
+                raise ExprError(f"random() expects 0..2 args, got {len(args)}")
             if len(args) == 0:
                 return _RandomCandidates((0, 1))
             if len(args) == 1:
@@ -456,7 +511,7 @@ def eval_mesh_expr(
     body = _strip_expr_prefix(expr_str)
     try:
         val = _ExprParser(body, vars_dict, components_dict).parse()
-    except (ExprError, TypeError, ValueError, ZeroDivisionError, RecursionError) as exc:
+    except (ExprError, TypeError, ValueError, ZeroDivisionError, OverflowError, RecursionError) as exc:
         lits = [lit for lit in extract_string_literals(expr_str) if lit in known_meshes]
         return lits, True, [f"Could not evaluate mesh expression {expr_str!r} ({exc}); using literal candidates"]
 
@@ -502,20 +557,44 @@ def eval_modifier_expr(
     if s.startswith("$="):
         body = s[2:].strip()
         try:
-            res = _ExprParser(body, vars_dict, components_dict).parse()
+            res = _ExprParser(body, vars_dict, components_dict, expand_random=False).parse()
             if isinstance(res, _RandomCandidates):
                 res = res.values[0] if res.values else None
             if isinstance(res, (int, float)) and not isinstance(res, bool) and math.isfinite(float(res)):
                 return float(res), None
             return None, f"Modifier expression {val!r} evaluated to non-number {res!r}"
-        except (ExprError, TypeError, ValueError, ZeroDivisionError, RecursionError) as exc:
+        except (ExprError, TypeError, ValueError, ZeroDivisionError, OverflowError, RecursionError) as exc:
             return None, f"Could not evaluate modifier expression {val!r}: {exc}"
     if s.startswith("$"):
         v = vars_dict.get(s)
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             return float(v), None
+        if isinstance(v, str) and v.strip().startswith("$="):
+            return eval_modifier_expr(v, vars_dict, components_dict)
         return None, f"Unresolved modifier variable {val!r}"
     try:
         return float(s), None
     except ValueError:
         return None, f"Non-numeric modifier value {val!r}"
+
+
+def eval_string_expr(
+    val: Any,
+    vars_dict: dict[str, Any],
+    components_dict: dict[str, Any],
+) -> str | None:
+    """Safely evaluate a string expression (e.g. dynamic glowMap target) to a single string."""
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    if not s.startswith("$="):
+        return s
+    try:
+        res = _ExprParser(s[2:].strip(), vars_dict, components_dict, expand_random=False).parse()
+    except (ExprError, TypeError, ValueError, ZeroDivisionError, OverflowError, RecursionError):
+        return None
+    if isinstance(res, str) and res.strip():
+        return res.strip()
+    return None

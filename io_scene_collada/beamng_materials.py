@@ -7,9 +7,13 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 from .beamng.lenient_json import parse as loads_lenient_json
+
+_BLENDER_DUP_SUFFIX_RE = re.compile(r"\.\d+$")
+_BEAMNG_TEX_TAGS = (".normal", ".color", ".data")
 
 _RASTER_EXTS_FOR_DDS_FALLBACK = frozenset({
     ".png",
@@ -25,7 +29,7 @@ _COLOR_MAP_KEYS = ("baseColorMap", "colorMap", "diffuseMap")
 
 
 def alt_image_refs(raw_ref: str) -> list[str]:
-    """Return image reference candidates, adding .dds/.png fallbacks for BeamNG assets."""
+    """Return image reference candidates, adding .dds/.png and BeamNG tag fallbacks."""
     if not raw_ref:
         return []
     out = [raw_ref]
@@ -37,7 +41,46 @@ def alt_image_refs(raw_ref: str) -> list[str]:
         out.append(root + ".png")
     elif not ext_low:
         out.extend((root + ".dds", root + ".png", root + ".jpg", root + ".tga"))
+    # BeamNG materials sometimes reference foo.normal.png while the archive ships foo.dds
+    root_low = root.lower()
+    for tag in _BEAMNG_TEX_TAGS:
+        if root_low.endswith(tag) and len(root) > len(tag):
+            base = root[: -len(tag)]
+            for cand in (base + ".dds", base + ".png"):
+                if cand not in out:
+                    out.append(cand)
+            break
     return out
+
+
+def iter_material_lookup_keys(*names: str) -> list[str]:
+    """Return ordered lookup keys: exact & COLLADA-suffix stripped first, then .NNN fallback."""
+    primary: list[str] = []
+    fallback: list[str] = []
+    seen: set[str] = set()
+
+    def _add(dst: list[str], raw: str) -> None:
+        k = raw.strip().lower()
+        if k and k not in seen:
+            seen.add(k)
+            dst.append(k)
+
+    for nm in names:
+        if not nm:
+            continue
+        k = nm.strip().lower()
+        _add(primary, k)
+        base_k = k
+        for suffix in ("-material", "-effect", "_material"):
+            if k.endswith(suffix) and len(k) > len(suffix):
+                base_k = k[: -len(suffix)]
+                _add(primary, base_k)
+        # Fallback for Blender duplicate numeric suffixes in game DAEs (e.g. fullsize_glass.001)
+        for cand in (k, base_k):
+            stripped = _BLENDER_DUP_SUFFIX_RE.sub("", cand)
+            if stripped != cand:
+                _add(fallback, stripped)
+    return primary + fallback
 
 
 def _extract_map_strings(val: Any) -> list[str]:
@@ -83,12 +126,7 @@ def _extract_entry_color_maps(entry: dict[str, Any]) -> list[str]:
     return found
 
 
-def parse_beamng_materials_json(text: str) -> dict[str, list[str]]:
-    """Parse a BeamNG main.materials.json into {lowercased_material_name: [color_map_paths]}."""
-    data = loads_lenient_json(text)
-    if not isinstance(data, dict):
-        return {}
-
+def _extract_materials_from_dict(data: dict[str, Any]) -> dict[str, list[str]]:
     primary: dict[str, list[str]] = {}
     secondary: dict[str, list[str]] = {}
 
@@ -129,34 +167,29 @@ def parse_beamng_materials_json(text: str) -> dict[str, list[str]]:
     return result
 
 
+def parse_beamng_materials_json(text: str) -> dict[str, list[str]]:
+    """Parse a BeamNG main.materials.json into {lowercased_material_name: [color_map_paths]}."""
+    data = loads_lenient_json(text)
+    if not isinstance(data, dict):
+        return {}
+    return _extract_materials_from_dict(data)
+
+
 def lookup_material_color_maps(mat_index: dict[str, list[str]], *names: str) -> list[str]:
-    """Look up candidate color maps trying exact names and common COLLADA suffixes."""
+    """Look up candidate color maps trying exact names, COLLADA suffixes, and .NNN fallbacks."""
     if not mat_index:
         return []
-    candidates: list[str] = []
-    seen_keys: set[str] = set()
-
-    def _push_key(raw: str) -> None:
-        k = raw.strip().lower()
-        if k and k not in seen_keys:
-            seen_keys.add(k)
-            candidates.append(k)
-
-    for nm in names:
-        if not nm:
-            continue
-        _push_key(nm)
-        for suffix in ("-material", "-effect", "_material"):
-            if nm.lower().endswith(suffix) and len(nm) > len(suffix):
-                _push_key(nm[: -len(suffix)])
-
     out: list[str] = []
     seen_maps: set[str] = set()
-    for key in candidates:
-        for ref in mat_index.get(key, ()):
-            if ref not in seen_maps:
-                seen_maps.add(ref)
-                out.append(ref)
+    for key in iter_material_lookup_keys(*names):
+        refs = mat_index.get(key)
+        if refs:
+            for ref in refs:
+                if ref not in seen_maps:
+                    seen_maps.add(ref)
+                    out.append(ref)
+            if out:
+                break
     return out
 
 
@@ -293,7 +326,15 @@ def _first_map(d: dict[str, Any], *keys: str) -> tuple[str, int]:
             continue
         refs = _extract_map_strings(d[key])
         if refs:
-            uv_raw = d.get(f"{key}UseUV", 0)
+            uv_key = f"{key}UseUV"
+            if uv_key in d:
+                uv_raw = d[uv_key]
+            elif key in ("baseColorMap", "colorMap") and "diffuseMapUseUV" in d:
+                uv_raw = d["diffuseMapUseUV"]
+            elif key == "clearcoatMap" and "clearCoatMapUseUV" in d:
+                uv_raw = d["clearCoatMapUseUV"]
+            else:
+                uv_raw = 0
             uv_idx = 1 if uv_raw in (1, True, "1") else 0
             return refs[0], uv_idx
     return "", 0
@@ -408,6 +449,11 @@ def _parse_stage(stage_dict: dict[str, Any], entry: dict[str, Any], *, is_base_l
     if em_raw is None and is_base_layer:
         em_raw = entry.get("emissiveFactor")
     em_fac = _parse_rgb_factor(em_raw, em_default) if em_raw is not None else em_default
+    em_bool = _first_bool(stage_dict, "emissive") or (is_base_layer and _first_bool(entry, "emissive"))
+    if em_bool and not em_map and em_raw is None:
+        em_map = bc_map
+        em_uv = bc_uv
+        em_fac = (bc_fac[0], bc_fac[1], bc_fac[2])
 
     inst_diff = _first_bool(stage_dict, "instanceDiffuse") or (
         is_base_layer and _first_bool(entry, "instanceDiffuse")
@@ -491,12 +537,7 @@ def _parse_single_spec(name: str, entry: dict[str, Any]) -> BeamngMaterialSpec |
     )
 
 
-def parse_beamng_material_specs(text: str) -> dict[str, BeamngMaterialSpec]:
-    """Parse BeamNG *.materials.json into {lowercased_material_name: BeamngMaterialSpec}."""
-    data = loads_lenient_json(text)
-    if not isinstance(data, dict):
-        return {}
-
+def _extract_specs_from_dict(data: dict[str, Any]) -> dict[str, BeamngMaterialSpec]:
     primary: dict[str, BeamngMaterialSpec] = {}
     secondary: dict[str, BeamngMaterialSpec] = {}
 
@@ -530,21 +571,32 @@ def parse_beamng_material_specs(text: str) -> dict[str, BeamngMaterialSpec]:
     return result
 
 
+def parse_beamng_material_specs(text: str) -> dict[str, BeamngMaterialSpec]:
+    """Parse BeamNG *.materials.json into {lowercased_material_name: BeamngMaterialSpec}."""
+    data = loads_lenient_json(text)
+    if not isinstance(data, dict):
+        return {}
+    return _extract_specs_from_dict(data)
+
+
+def parse_beamng_materials_and_specs(
+    text: str, *, include_specs: bool = True
+) -> tuple[dict[str, list[str]], dict[str, BeamngMaterialSpec]]:
+    """Parse BeamNG *.materials.json once, returning (color_maps, specs)."""
+    data = loads_lenient_json(text)
+    if not isinstance(data, dict):
+        return {}, {}
+    return _extract_materials_from_dict(data), (_extract_specs_from_dict(data) if include_specs else {})
+
+
 def lookup_material_spec(
     spec_index: dict[str, BeamngMaterialSpec], *names: str
 ) -> BeamngMaterialSpec | None:
-    """Look up a BeamngMaterialSpec trying exact names and common COLLADA suffixes."""
+    """Look up a BeamngMaterialSpec trying exact names, COLLADA suffixes, and .NNN fallbacks."""
     if not spec_index:
         return None
-    for nm in names:
-        if not nm:
-            continue
-        k = nm.strip().lower()
-        if k in spec_index:
-            return spec_index[k]
-        for suffix in ("-material", "-effect", "_material"):
-            if k.endswith(suffix) and len(k) > len(suffix):
-                stripped = k[: -len(suffix)]
-                if stripped in spec_index:
-                    return spec_index[stripped]
+    for key in iter_material_lookup_keys(*names):
+        hit = spec_index.get(key)
+        if hit is not None:
+            return hit
     return None

@@ -92,21 +92,19 @@ def get_or_create_beamng_v15_node_group() -> NodeTree:
     p2_col = _obj_attr("beamng_paint2", (-900, 340))
     p3_col = _obj_attr("beamng_paint3", (-900, 180))
 
-    p1_met = _obj_attr("beamng_paint1_metallic", (-900, -100))
-    p2_met = _obj_attr("beamng_paint2_metallic", (-900, -240))
-    p3_met = _obj_attr("beamng_paint3_metallic", (-900, -380))
+    # Pack (metallic, roughness, clearcoat, clearcoat_roughness) into one vec4 per paint
+    # so total OBJECT attributes stay at 6 (<= EEVEE's GPU_MAX_UNIFORM_ATTR = 8).
+    def _unpack_pbr(attr_name: str, y: float):
+        a = _obj_attr(attr_name, (-900, y))
+        sc = nodes.new("ShaderNodeSeparateColor")
+        sc.mode = "RGB"
+        sc.location = (-680, y)
+        links.new(a.outputs["Color"], sc.inputs["Color"])
+        return sc.outputs["Red"], sc.outputs["Green"], sc.outputs["Blue"], a.outputs["Alpha"]
 
-    p1_rgh = _obj_attr("beamng_paint1_roughness", (-900, -560))
-    p2_rgh = _obj_attr("beamng_paint2_roughness", (-900, -700))
-    p3_rgh = _obj_attr("beamng_paint3_roughness", (-900, -840))
-
-    p1_coat = _obj_attr("beamng_paint1_clearcoat", (-900, -1020))
-    p2_coat = _obj_attr("beamng_paint2_clearcoat", (-900, -1160))
-    p3_coat = _obj_attr("beamng_paint3_clearcoat", (-900, -1300))
-
-    p1_crgh = _obj_attr("beamng_paint1_clearcoat_roughness", (-900, -1480))
-    p2_crgh = _obj_attr("beamng_paint2_clearcoat_roughness", (-900, -1620))
-    p3_crgh = _obj_attr("beamng_paint3_clearcoat_roughness", (-900, -1760))
+    p1_met, p1_rgh, p1_coat, p1_crgh = _unpack_pbr("beamng_paint1_pbr", -360)
+    p2_met, p2_rgh, p2_coat, p2_crgh = _unpack_pbr("beamng_paint2_pbr", -580)
+    p3_met, p3_rgh, p3_coat, p3_crgh = _unpack_pbr("beamng_paint3_pbr", -800)
 
     # Separate palette mask R/G/B and gate by Use Palette (plus Instance Diffuse for paint 1)
     sep = nodes.new("ShaderNodeSeparateColor")
@@ -175,14 +173,14 @@ def get_or_create_beamng_v15_node_group() -> NodeTree:
     links.new(ao_mul.outputs["Result"], bsdf.inputs["Base Color"])
 
     # Helper to blend a scalar channel with paint 1/2/3 values under w1/w2/w3
-    def _blend_scalar_paints(base_sock, p1_node, p2_node, p3_node, y: float):
+    def _blend_scalar_paints(base_sock, p1_sock, p2_sock, p3_sock, y: float):
         m1 = nodes.new("ShaderNodeMix")
         m1.data_type = "FLOAT"
         m1.clamp_factor = True
         m1.location = (-300, y)
         links.new(w1_final.outputs[0], m1.inputs["Factor"])
         links.new(base_sock, m1.inputs["A"])
-        links.new(p1_node.outputs["Fac"], m1.inputs["B"])
+        links.new(p1_sock, m1.inputs["B"])
 
         m2 = nodes.new("ShaderNodeMix")
         m2.data_type = "FLOAT"
@@ -190,7 +188,7 @@ def get_or_create_beamng_v15_node_group() -> NodeTree:
         m2.location = (-120, y)
         links.new(w2_final.outputs[0], m2.inputs["Factor"])
         links.new(m1.outputs["Result"], m2.inputs["A"])
-        links.new(p2_node.outputs["Fac"], m2.inputs["B"])
+        links.new(p2_sock, m2.inputs["B"])
 
         m3 = nodes.new("ShaderNodeMix")
         m3.data_type = "FLOAT"
@@ -198,7 +196,7 @@ def get_or_create_beamng_v15_node_group() -> NodeTree:
         m3.location = (60, y)
         links.new(w3_final.outputs[0], m3.inputs["Factor"])
         links.new(m2.outputs["Result"], m3.inputs["A"])
-        links.new(p3_node.outputs["Fac"], m3.inputs["B"])
+        links.new(p3_sock, m3.inputs["B"])
         return m3.outputs["Result"]
 
     links.new(_blend_scalar_paints(gi.outputs["Metallic"], p1_met, p2_met, p3_met, -160), bsdf.inputs["Metallic"])
@@ -229,18 +227,25 @@ def get_or_create_beamng_v15_node_group() -> NodeTree:
     return ng
 
 
-def _image_has_non_opaque_alpha(ima: Image) -> bool:
+def _image_has_non_opaque_alpha(ima: Image, cache: dict[int, bool] | None = None) -> bool:
     """Return True if an image has any alpha values noticeably below 1.0."""
+    ptr = ima.as_pointer() if cache is not None else 0
+    if cache is not None and ptr in cache:
+        return cache[ptr]
     try:
         n_px = len(ima.pixels)
         if n_px < 4 or ima.channels < 4:
-            return False
-        buf = np.empty(n_px, dtype=np.float32)
-        ima.pixels.foreach_get(buf)
-        alphas = buf[3::4]
-        return bool(np.any(alphas < 0.99))
+            res = False
+        else:
+            buf = np.empty(n_px, dtype=np.float32)
+            ima.pixels.foreach_get(buf)
+            alphas = buf[3::4]
+            res = bool(np.any(alphas < 0.99))
     except Exception:
-        return False
+        res = False
+    if cache is not None:
+        cache[ptr] = res
+    return res
 
 
 def apply_beamng_invis_material(ma: Material) -> None:
@@ -389,7 +394,11 @@ def _build_stage_shader(
                 mul.inputs[1].default_value = stage.opacity_factor
                 return mul.outputs[0], None
             return op_tex.outputs["Color"], None
-        if bc_tex is not None and bc_tex.image is not None and _image_has_non_opaque_alpha(bc_tex.image):
+        if (
+            bc_tex is not None
+            and bc_tex.image is not None
+            and _image_has_non_opaque_alpha(bc_tex.image, getattr(mat_ctx, "_alpha_cache", None))
+        ):
             if abs(stage.opacity_factor - 1.0) > 1e-4:
                 mul = nodes.new("ShaderNodeMath")
                 mul.operation = "MULTIPLY"
@@ -560,10 +569,15 @@ def _build_stage_shader(
         else:
             cur_col_sock = p1_col.outputs["Color"]
 
-        links.new(_obj_attr("beamng_paint1_metallic", -380).outputs["Fac"], bsdf.inputs["Metallic"])
-        links.new(_obj_attr("beamng_paint1_roughness", -540).outputs["Fac"], bsdf.inputs["Roughness"])
-        links.new(_obj_attr("beamng_paint1_clearcoat", -700).outputs["Fac"], bsdf.inputs["Coat Weight"])
-        links.new(_obj_attr("beamng_paint1_clearcoat_roughness", -860).outputs["Fac"], bsdf.inputs["Coat Roughness"])
+        p1_pbr = _obj_attr("beamng_paint1_pbr", -460)
+        p1_sep = nodes.new("ShaderNodeSeparateColor")
+        p1_sep.mode = "RGB"
+        p1_sep.location = (-80 + x_off, -460 + y_base)
+        links.new(p1_pbr.outputs["Color"], p1_sep.inputs["Color"])
+        links.new(p1_sep.outputs["Red"], bsdf.inputs["Metallic"])
+        links.new(p1_sep.outputs["Green"], bsdf.inputs["Roughness"])
+        links.new(p1_sep.outputs["Blue"], bsdf.inputs["Coat Weight"])
+        links.new(p1_pbr.outputs["Alpha"], bsdf.inputs["Coat Roughness"])
     else:
         _wire_scalar_map(met_tex, stage.metallic_factor, bsdf.inputs["Metallic"], -380)
         _wire_scalar_map(rgh_tex, stage.roughness_factor, bsdf.inputs["Roughness"], -660)
@@ -670,7 +684,14 @@ def apply_paint_properties_to_object(ob: Object, paints: list[PcPaint]) -> None:
             ob.id_properties_ui(col_key).update(subtype="COLOR", min=0.0, max=1.0)
         except Exception:
             pass
+        ob[f"beamng_paint{n}_pbr"] = (
+            float(p.metallic),
+            float(p.roughness),
+            float(p.clearcoat),
+            float(p.clearcoat_roughness),
+        )
         ob[f"beamng_paint{n}_metallic"] = float(p.metallic)
         ob[f"beamng_paint{n}_roughness"] = float(p.roughness)
         ob[f"beamng_paint{n}_clearcoat"] = float(p.clearcoat)
         ob[f"beamng_paint{n}_clearcoat_roughness"] = float(p.clearcoat_roughness)
+    ob.update_tag()

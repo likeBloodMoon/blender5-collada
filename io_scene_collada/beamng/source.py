@@ -27,6 +27,74 @@ _INST_NAME_RE = re.compile(rb'<instance_geometry\b[^>]*?\bname="([^"]*)"')
 
 _MAX_TEXT_ENTRY_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap for json/jbeam/pc
 _MAX_ZIP_ENTRIES = 50_000
+_MAX_ZIP_ENTRY_BYTES = 1 * 1024 * 1024 * 1024       # 1 GiB
+_MAX_ZIP_TOTAL_BYTES = 4 * 1024 * 1024 * 1024       # 4 GiB
+_ZIP_RATIO_THRESHOLD_BYTES = 50 * 1024 * 1024       # 50 MB
+_MAX_ZIP_RATIO = 200.0
+_ZIP_READ_CHUNK_BYTES = 1024 * 1024                 # 1 MiB streaming chunk
+
+
+def read_zip_entry_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo | str,
+    *,
+    max_entry_bytes: int = _MAX_ZIP_ENTRY_BYTES,
+    max_total_bytes: int | None = _MAX_ZIP_TOTAL_BYTES,
+    bytes_read: int = 0,
+    ratio_threshold_bytes: int = _ZIP_RATIO_THRESHOLD_BYTES,
+    max_ratio: float = _MAX_ZIP_RATIO,
+) -> bytes:
+    """Read a zip entry while streaming under hard byte and compression-ratio caps.
+
+    Enforces limits both from the zip header and during actual decompression so
+    spoofed headers cannot blow up memory.
+    """
+    zi = zf.getinfo(info) if isinstance(info, str) else info
+    file_size = zi.file_size
+    if file_size > max_entry_bytes:
+        raise ValueError(
+            f"Archive entry '{zi.filename}' exceeds uncompressed limit ({file_size} > {max_entry_bytes} bytes)"
+        )
+    if max_total_bytes is not None and bytes_read + file_size > max_total_bytes:
+        raise ValueError(
+            f"Archive total uncompressed size exceeds limit at '{zi.filename}'"
+        )
+    comp_size = max(zi.compress_size, 1)
+    if file_size > ratio_threshold_bytes:
+        ratio = file_size / comp_size
+        if ratio > max_ratio:
+            raise ValueError(
+                f"Archive entry '{zi.filename}' exceeds compression ratio limit "
+                f"({ratio:.1f}x > {max_ratio:.0f}x for {file_size} bytes)"
+            )
+
+    hard_cap = max_entry_bytes
+    if max_total_bytes is not None:
+        hard_cap = min(hard_cap, max(0, max_total_bytes - bytes_read))
+    ratio_cap = max(ratio_threshold_bytes, int(comp_size * max_ratio))
+    stream_cap = min(hard_cap, ratio_cap)
+
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(zi, "r") as fp:
+        while True:
+            remaining = stream_cap - total
+            chunk = fp.read(min(_ZIP_READ_CHUNK_BYTES, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > hard_cap:
+                raise ValueError(
+                    f"Archive entry '{zi.filename}' exceeded uncompressed size limit during read"
+                )
+            if total > ratio_threshold_bytes and (total / comp_size) > max_ratio:
+                raise ValueError(
+                    f"Archive entry '{zi.filename}' exceeds compression ratio limit during read"
+                )
+            chunks.append(chunk)
+    if not chunks:
+        return b""
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
 def _norm_path(raw: str) -> str:
@@ -120,6 +188,7 @@ class VehicleSource:
         self._cdae_nodes_indexed: bool = False
         self._mesh_to_dae: dict[str, list[str]] = {}
         self._mesh_to_cdae: dict[str, list[str]] = {}
+        self._zip_bytes_read: int = 0
 
     def scan(self, *, index_dae_nodes: bool = True) -> None:
         if self.is_zip:
@@ -136,10 +205,19 @@ class VehicleSource:
             return next(iter(self.vehicles.keys()))
         return ""
 
-    def _read_entry_bytes(self, zf: zipfile.ZipFile | None, norm: str) -> bytes:
+    def _read_entry_bytes(
+        self, zf: zipfile.ZipFile | None, norm: str, *, max_bytes: int = _MAX_ZIP_ENTRY_BYTES
+    ) -> bytes:
         if self.is_zip:
             assert zf is not None
-            return zf.read(self.zip_orig_name[norm])
+            data = read_zip_entry_bounded(
+                zf,
+                self.zip_orig_name[norm],
+                max_entry_bytes=max_bytes,
+                bytes_read=self._zip_bytes_read,
+            )
+            self._zip_bytes_read += len(data)
+            return data
         with open(self.disk_paths[norm], "rb") as f:
             return f.read()
 
@@ -238,13 +316,13 @@ class VehicleSource:
                 if veh:
                     vinfo = self.vehicles.setdefault(veh, VehicleInfo(name=veh))
                     vinfo.jbeam_files.append(norm)
-                raw = self._read_entry_bytes(zf, norm)
+                raw = self._read_entry_bytes(zf, norm, max_bytes=_MAX_TEXT_ENTRY_BYTES)
                 self.part_index.add_jbeam_text(raw.decode("utf-8", errors="replace"), norm)
 
             elif ext == ".pc":
                 if size_bytes > _MAX_TEXT_ENTRY_BYTES:
                     continue
-                raw = self._read_entry_bytes(zf, norm)
+                raw = self._read_entry_bytes(zf, norm, max_bytes=_MAX_TEXT_ENTRY_BYTES)
                 stem = os.path.splitext(norm.rsplit("/", 1)[-1])[0]
                 try:
                     pc_obj = parse_pc(raw.decode("utf-8", errors="replace"), norm)
@@ -260,7 +338,11 @@ class VehicleSource:
                 bname = low.rsplit("/", 1)[-1]
                 if bname == "info.json" and veh and size_bytes <= _MAX_TEXT_ENTRY_BYTES:
                     try:
-                        doc = parse(self._read_entry_bytes(zf, norm).decode("utf-8", errors="replace"))
+                        doc = parse(
+                            self._read_entry_bytes(zf, norm, max_bytes=_MAX_TEXT_ENTRY_BYTES).decode(
+                                "utf-8", errors="replace"
+                            )
+                        )
                         if isinstance(doc, dict):
                             info_json_by_vehicle[veh] = doc
                     except JbeamError:
@@ -268,7 +350,11 @@ class VehicleSource:
                 elif bname.startswith("info_") and veh and size_bytes <= _MAX_TEXT_ENTRY_BYTES:
                     cfg_key = bname[5:-5]  # strip "info_" and ".json"
                     try:
-                        doc = parse(self._read_entry_bytes(zf, norm).decode("utf-8", errors="replace"))
+                        doc = parse(
+                            self._read_entry_bytes(zf, norm, max_bytes=_MAX_TEXT_ENTRY_BYTES).decode(
+                                "utf-8", errors="replace"
+                            )
+                        )
                         if isinstance(doc, dict):
                             config_info_by_key[(veh.lower(), cfg_key)] = doc
                     except JbeamError:
@@ -360,6 +446,11 @@ class VehicleSource:
                     self.common_path = c_zip
                     self.common_is_zip = True
                     return
+        if _BEAMNG_INSTALL_DIR:
+            c_path, c_is_zip = resolve_beamng_install_common(_BEAMNG_INSTALL_DIR)
+            if c_path is not None:
+                self.common_path = c_path
+                self.common_is_zip = c_is_zip
 
     def ensure_dae_nodes_indexed(self) -> None:
         if self._dae_nodes_indexed:
@@ -383,6 +474,20 @@ class VehicleSource:
         from ..cdae.msgpack_lite import MsgPackError, MsgPackReader
         from ..cdae.reader import CdaeError, SUPPORTED_CDAE_VERSION, read_cdae_bytes
 
+        def _read_cdae_header_names(fh) -> set[str] | None:
+            head8 = fh.read(8)
+            if len(head8) != 8:
+                return None
+            ver_val, hsz = struct.unpack_from("<II", head8, 0)
+            if (ver_val & 0xFF) != SUPPORTED_CDAE_VERSION or not (0 < hsz <= 4 * 1024 * 1024):
+                return None
+            hdr = MsgPackReader(fh.read(hsz)).read(zero_copy_bin=False)
+            if isinstance(hdr, dict) and isinstance(hdr.get("objectNames"), list):
+                obj_names = [s for s in hdr["objectNames"] if isinstance(s, str) and s]
+                if obj_names:
+                    return set(obj_names)
+            return None
+
         zf = zipfile.ZipFile(self.path, "r") if self.is_zip else None
         try:
             for entry in self.cdae_models:
@@ -393,26 +498,10 @@ class VehicleSource:
                         if self.is_zip:
                             assert zf is not None
                             with zf.open(self.zip_orig_name[entry.path], "r") as fh:
-                                head8 = fh.read(8)
-                                if len(head8) == 8:
-                                    ver_val, hsz = struct.unpack_from("<II", head8, 0)
-                                    if (ver_val & 0xFF) == SUPPORTED_CDAE_VERSION and 0 < hsz <= 4 * 1024 * 1024:
-                                        hdr = MsgPackReader(fh.read(hsz)).read(zero_copy_bin=False)
-                                        if isinstance(hdr, dict) and isinstance(hdr.get("objectNames"), list):
-                                            obj_names = [s for s in hdr["objectNames"] if isinstance(s, str) and s]
-                                            if obj_names:
-                                                names = set(obj_names)
+                                names = _read_cdae_header_names(fh)
                         else:
                             with open(self.disk_paths[entry.path], "rb") as fh:
-                                head8 = fh.read(8)
-                                if len(head8) == 8:
-                                    ver_val, hsz = struct.unpack_from("<II", head8, 0)
-                                    if (ver_val & 0xFF) == SUPPORTED_CDAE_VERSION and 0 < hsz <= 4 * 1024 * 1024:
-                                        hdr = MsgPackReader(fh.read(hsz)).read(zero_copy_bin=False)
-                                        if isinstance(hdr, dict) and isinstance(hdr.get("objectNames"), list):
-                                            obj_names = [s for s in hdr["objectNames"] if isinstance(s, str) and s]
-                                            if obj_names:
-                                                names = set(obj_names)
+                                names = _read_cdae_header_names(fh)
                     except (MsgPackError, OSError, ValueError):
                         names = None
 
@@ -485,8 +574,65 @@ class VehicleSource:
         return len(models) > 1 or has_valid_configs
 
 
-# Session cache keyed by (abs_path, size, mtime_ns, index_dae_nodes)
+# Bounded LRU session cache for zip archives keyed by (abs_path, size, mtime_ns).
+# Loose folders are not cached so edits to .jbeam/.pc files on disk are always picked up.
+_MAX_SOURCE_CACHE = 16
 _SOURCE_CACHE: dict[tuple[str, int, int], VehicleSource] = {}
+_BEAMNG_INSTALL_DIR: str = ""
+
+
+def set_beamng_install_dir(path: str) -> None:
+    global _BEAMNG_INSTALL_DIR
+    _BEAMNG_INSTALL_DIR = path.strip() if path else ""
+
+
+def resolve_beamng_install_common(install_dir: str) -> tuple[str | None, bool]:
+    """Resolve common.zip (or common/ folder) from a user-configured BeamNG install path (#15)."""
+    if not install_dir:
+        return None, False
+    base = os.path.abspath(install_dir)
+    if not os.path.isdir(base):
+        return None, False
+    for rel, is_zip in (
+        (os.path.join("content", "vehicles", "common.zip"), True),
+        (os.path.join("vehicles", "common.zip"), True),
+        ("common.zip", True),
+        (os.path.join("content", "vehicles", "common"), False),
+        (os.path.join("vehicles", "common"), False),
+    ):
+        cand = os.path.join(base, rel)
+        if is_zip and os.path.isfile(cand):
+            return cand, True
+        if not is_zip and os.path.isdir(cand):
+            return cand, False
+    return None, False
+
+
+def detect_beamng_install(install_dir: str) -> tuple[bool, str]:
+    """Validate a BeamNG install folder and return (ok, human_status) (#15)."""
+    if not install_dir or not install_dir.strip():
+        return False, "Not set (uses common.zip next to opened vehicle archives)"
+    base = os.path.abspath(install_dir.strip())
+    if not os.path.isdir(base):
+        return False, "Folder does not exist"
+    c_path, _ = resolve_beamng_install_common(base)
+    if c_path is None:
+        return False, "common.zip not found under content/vehicles/ or vehicles/"
+    ver = ""
+    for vname in ("version.txt", "integrity.json"):
+        vpath = os.path.join(base, vname)
+        if os.path.isfile(vpath) and vname == "version.txt":
+            try:
+                with open(vpath, encoding="utf-8", errors="replace") as f:
+                    ver = f.readline().strip()
+            except OSError:
+                pass
+            break
+    return True, (f"Detected BeamNG.drive {ver}" if ver else f"Found {os.path.basename(c_path)}")
+
+
+def source_cache_count() -> int:
+    return len(_SOURCE_CACHE)
 
 
 def clear_source_cache() -> None:
@@ -506,13 +652,20 @@ def load_vehicle_source(path: str, *, index_dae_nodes: bool = True) -> VehicleSo
     """Load (or return cached) VehicleSource for a .zip archive or loose file/folder."""
     abs_p = os.path.abspath(path)
     is_zip = os.path.isfile(abs_p) and os.path.splitext(abs_p)[1].lower() in (".zip", ".zae", ".kmz")
+    if not is_zip:
+        src = VehicleSource(abs_p, is_zip=False)
+        src.scan(index_dae_nodes=index_dae_nodes)
+        return src
     key = _cache_key(abs_p)
-    cached = _SOURCE_CACHE.get(key)
+    cached = _SOURCE_CACHE.pop(key, None)
     if cached is not None:
+        _SOURCE_CACHE[key] = cached
         if index_dae_nodes:
             cached.ensure_dae_nodes_indexed()
         return cached
-    src = VehicleSource(abs_p, is_zip=is_zip)
+    src = VehicleSource(abs_p, is_zip=True)
     src.scan(index_dae_nodes=index_dae_nodes)
+    while len(_SOURCE_CACHE) >= _MAX_SOURCE_CACHE:
+        _SOURCE_CACHE.pop(next(iter(_SOURCE_CACHE)))
     _SOURCE_CACHE[key] = src
     return src

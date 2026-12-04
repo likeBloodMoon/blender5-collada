@@ -27,13 +27,23 @@ from bpy_extras.io_utils import (
     poll_file_object_drop,
 )
 
+from .beamng.check import register_check, run_beamng_checks, unregister_check
 from .beamng.picker import execute_beamng_import, register_picker, unregister_picker
-from .beamng.source import load_vehicle_source
+from .beamng.source import (
+    clear_source_cache,
+    detect_beamng_install,
+    load_vehicle_source,
+    set_beamng_install_dir,
+    source_cache_count,
+)
 from .cdae.exporter import CdaeExporter, CdaeExportSettings, zstd_available
 from .cdae.importer import CdaeImporter, CdaeImportSettings
-from .collada_utils import report_capped
+from .collada_utils import report_capped, set_default_report_limit
 from .export_collada import DocumentExporter, ExportSettings
 from .import_collada import DocumentImporter, ImportSettings
+
+# Public add-on integration API version (checked by external add-ons such as Parts Configurator)
+API_VERSION: tuple[int, int, int] = (1, 6, 0)
 
 
 _AXIS_ITEMS = (
@@ -385,7 +395,7 @@ class WM_OT_collada_export(bpy.types.Operator, ExportHelper):
             sub.enabled = self.selected
             sub.prop(self, "include_children")
             sub.prop(self, "include_armatures")
-            sub.prop(self, "include_shapekeys")
+            col.prop(self, "include_shapekeys")
 
             box = layout.box()
             box.label(text="Global Orientation", icon="ORIENTATION_GLOBAL")
@@ -457,6 +467,12 @@ class WM_OT_collada_export(bpy.types.Operator, ExportHelper):
             col.prop(self, "limit_precision")
 
     def invoke(self, context, event):
+        prefs = get_addon_preferences(context)
+        if prefs is not None:
+            self.keep_normals = bool(prefs.default_keep_normals)
+            self.triangulate = bool(prefs.default_triangulate)
+            self.keep_quads = bool(prefs.default_keep_quads)
+            self.export_mesh_type_selection = prefs.default_export_mesh_type
         self.axis_ui_active = True
         self.prev_forward_axis = self.export_global_forward_selection
         self.prev_up_axis = self.export_global_up_selection
@@ -517,6 +533,16 @@ class WM_OT_collada_export(bpy.types.Operator, ExportHelper):
 
         exporter = DocumentExporter(context, settings)
         count = exporter.export_current_scene()
+        warnings = list(exporter.warnings)
+        prefs = get_addon_preferences(context)
+        if prefs is not None and prefs.run_beamng_check_before_export:
+            findings = run_beamng_checks(
+                exporter.export_set,
+                keep_quads=self.keep_quads,
+                cdae_export=False,
+            )
+            warnings.extend(f"BeamNG Check [{f.severity}]: {f.message}" for f in findings)
+        report_capped(self, "WARNING", warnings)
         if count == 0:
             self.report({"WARNING"}, "No objects selected -- Created empty export file")
             return {"CANCELLED"}
@@ -776,6 +802,7 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
                         fast_exact_normals=self.fast_exact_normals,
                         sharp_edges_from_normals=self.sharp_edges_from_normals,
                         sharp_angle_threshold=self.sharp_angle_threshold,
+                        double_sided_faces=self.double_sided_faces,
                     )
             except Exception as exc:
                 self.report(
@@ -1036,6 +1063,7 @@ class IMPORT_SCENE_OT_beamng_cdae(bpy.types.Operator, ImportHelper):
                         cdae_normals_mode=self.normals_mode,
                         cdae_merge_distance=self.merge_distance,
                         sharp_angle_threshold=self.sharp_angle_threshold,
+                        double_sided_faces=self.double_sided_faces,
                     )
             except Exception as exc:
                 self.report(
@@ -1164,6 +1192,14 @@ class EXPORT_SCENE_OT_beamng_cdae(bpy.types.Operator, ExportHelper):
         sub.enabled = zstd_available()
         sub.prop(self, "compress")
 
+    def invoke(self, context, event):
+        prefs = get_addon_preferences(context)
+        if prefs is not None:
+            self.keep_normals = bool(prefs.default_keep_normals)
+            self.export_mesh_type_selection = prefs.default_export_mesh_type
+            self.compress = bool(prefs.default_cdae_compress) and zstd_available()
+        return super().invoke(context, event)
+
     def execute(self, context):
         if not self.filepath:
             self.report({"ERROR"}, "No filepath given")
@@ -1180,7 +1216,13 @@ class EXPORT_SCENE_OT_beamng_cdae(bpy.types.Operator, ExportHelper):
         )
         exporter = CdaeExporter(context, settings)
         ok = exporter.export_document()
-        report_capped(self, "WARNING", exporter.warnings)
+        warnings = list(exporter.warnings)
+        prefs = get_addon_preferences(context)
+        if prefs is not None and prefs.run_beamng_check_before_export:
+            check_obs = context.selected_objects if self.use_selection else context.scene.objects
+            findings = run_beamng_checks(check_obs, keep_quads=False, cdae_export=True)
+            warnings.extend(f"BeamNG Check [{f.severity}]: {f.message}" for f in findings)
+        report_capped(self, "WARNING", warnings)
         if ok:
             return {"FINISHED"}
         report_capped(self, "ERROR", exporter.errors, fallback="BeamNG .cdae export failed")
@@ -1224,7 +1266,130 @@ def menu_func_export(self, context):
     )
 
 
+def _sync_preferences(prefs) -> None:
+    if prefs is None:
+        set_beamng_install_dir("")
+        set_default_report_limit(5)
+        return
+    set_beamng_install_dir(bpy.path.abspath(prefs.beamng_install_dir) if prefs.beamng_install_dir else "")
+    set_default_report_limit(0 if prefs.warnings_limit == "ALL" else 5)
+
+
+def get_addon_preferences(context=None):
+    """Return this extension's AddonPreferences instance, or None when running unregistered."""
+    ctx = context or bpy.context
+    prefs = getattr(ctx, "preferences", None)
+    if prefs is None or not __package__:
+        return None
+    addon = prefs.addons.get(__package__)
+    return getattr(addon, "preferences", None) if addon is not None else None
+
+
+class WM_OT_collada_clear_beamng_cache(bpy.types.Operator):
+    """Clear cached BeamNG archive scans from memory"""
+
+    bl_idname = "wm.collada_clear_beamng_cache"
+    bl_label = "Clear Source Cache"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        n = source_cache_count()
+        clear_source_cache()
+        self.report({"INFO"}, f"Cleared {n} cached BeamNG archive(s)")
+        return {"FINISHED"}
+
+
+class ColladaAddonPreferences(bpy.types.AddonPreferences):
+    """User preferences for Collada (.dae) and BeamNG (.cdae) Import/Export (#15)."""
+
+    bl_idname = __package__
+
+    beamng_install_dir: StringProperty(
+        name="BeamNG.drive Folder",
+        description="Optional BeamNG.drive install or content/vehicles folder used to find common.zip automatically",
+        subtype="DIR_PATH",
+        default="",
+        update=lambda self, _ctx: _sync_preferences(self),
+    )
+    default_keep_normals: BoolProperty(
+        name="Keep Normals",
+        description="Default Keep Normals setting for interactive .dae and .cdae exports",
+        default=True,
+    )
+    default_triangulate: BoolProperty(
+        name="Triangulate",
+        description="Default Triangulate setting for interactive .dae exports",
+        default=False,
+    )
+    default_keep_quads: BoolProperty(
+        name="Keep Quads",
+        description="Default Keep Quads setting for interactive .dae exports",
+        default=False,
+    )
+    default_export_mesh_type: EnumProperty(
+        name="Modifier Mode",
+        description="Default modifier evaluation mode for interactive exports",
+        items=(
+            ("view", "Viewport", "Apply modifiers with Viewport settings"),
+            ("render", "Render", "Apply modifiers with Render settings"),
+        ),
+        default="view",
+    )
+    default_cdae_compress: BoolProperty(
+        name="Compress .cdae (Zstandard)",
+        description="Default Zstandard compression setting for interactive .cdae exports",
+        default=False,
+    )
+    warnings_limit: EnumProperty(
+        name="Warnings Display",
+        description="How many warnings to show in the info bar after import/export",
+        items=(
+            ("5", "First 5", "Show up to 5 warnings plus a summary count"),
+            ("ALL", "Show All", "Show every warning individually"),
+        ),
+        default="5",
+        update=lambda self, _ctx: _sync_preferences(self),
+    )
+    run_beamng_check_before_export: BoolProperty(
+        name="Run BeamNG Check Before Export",
+        description="Run the non-blocking BeamNG pre-export linter and report warnings on export",
+        default=False,
+    )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+
+        box = layout.box()
+        box.label(text="BeamNG.drive", icon="FILE_FOLDER")
+        box.prop(self, "beamng_install_dir")
+        ok, status = detect_beamng_install(
+            bpy.path.abspath(self.beamng_install_dir) if self.beamng_install_dir else ""
+        )
+        row = box.row()
+        row.label(text=status, icon="CHECKMARK" if ok else "INFO")
+        row = box.row()
+        row.label(text=f"Cached archives in memory: {source_cache_count()}")
+        row.operator("wm.collada_clear_beamng_cache", text="Clear Cache", icon="TRASH")
+
+        box2 = layout.box()
+        box2.label(text="Default Export Options (UI Dialogs)", icon="EXPORT")
+        col = box2.column(align=False)
+        col.prop(self, "default_keep_normals")
+        col.prop(self, "default_triangulate")
+        col.prop(self, "default_keep_quads")
+        col.prop(self, "default_export_mesh_type")
+        col.prop(self, "default_cdae_compress")
+
+        box3 = layout.box()
+        box3.label(text="Diagnostics", icon="INFO")
+        box3.prop(self, "warnings_limit")
+        box3.prop(self, "run_beamng_check_before_export")
+
+
 classes = (
+    WM_OT_collada_clear_beamng_cache,
+    ColladaAddonPreferences,
     WM_OT_collada_export,
     WM_OT_collada_import,
     IMPORT_SCENE_OT_beamng_cdae,
@@ -1236,8 +1401,10 @@ classes = (
 
 def register():
     register_picker()
+    register_check()
     for cls in classes:
         bpy.utils.register_class(cls)
+    _sync_preferences(get_addon_preferences())
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
@@ -1245,6 +1412,8 @@ def register():
 def unregister():
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+    _sync_preferences(None)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
+    unregister_check()
     unregister_picker()

@@ -118,6 +118,8 @@ class ResolvedPart:
     slot_description: str
     from_common: bool
     file: str
+    node_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    slot_vars: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -129,6 +131,7 @@ class ResolvedMesh:
     slot_description: str
     modifiers: dict[str, Any] = field(default_factory=dict)
     evaluated_modifiers: dict[str, Any] = field(default_factory=dict)
+    node_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
     needs_placement: bool = False
     source_category: str = "missing"  # "own", "common", "other_zip", "missing"
     from_expression: bool = False
@@ -152,6 +155,8 @@ class ResolvedConfig:
     expr_count: int = 0
     duplicate_slot_warnings: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    resolved_vars: dict[str, Any] = field(default_factory=dict)
+    resolved_components: dict[str, Any] = field(default_factory=dict)
 
     def primary_mesh_names(self) -> set[str]:
         return {m.name for m in self.meshes if not m.is_alternative and m.source_category != "missing"}
@@ -364,12 +369,20 @@ def resolve_config(
     )
 
     used_path_keys: set[str] = set()
-    seen_visits: set[tuple[str, str]] = set()
-    walked_parts: list[tuple[PartDef, str, str, str]] = []  # (part, slot_path, slot_name, slot_desc)
+    active_parts: set[str] = set()
+    walked_parts: list[tuple[PartDef, str, str, str, dict[str, Any], list[dict[str, Any]]]] = []
     components: dict[str, Any] = {}
     vars_dict: dict[str, Any] = {}
 
-    def _walk(part_name: str, slot_path: str, slot_name: str, slot_desc: str, depth: int = 0) -> None:
+    def _walk(
+        part_name: str,
+        slot_path: str,
+        slot_name: str,
+        slot_desc: str,
+        depth: int = 0,
+        inherited_vars: dict[str, Any] | None = None,
+        inherited_offsets: list[dict[str, Any]] | None = None,
+    ) -> None:
         if not part_name or part_name == "none":
             return
         part = pool.get(part_name)
@@ -378,11 +391,10 @@ def resolve_config(
                 result.missing_parts.append(part_name)
             return
 
-        visit_key = (part_name, slot_path)
-        if visit_key in seen_visits:
+        if part_name in active_parts:
             result.cycles += 1
             result.warnings.append(
-                f"Cycle detected: part '{part_name}' already visited at '{slot_path}'"
+                f"Cycle detected: part '{part_name}' already active in ancestor chain at '{slot_path}'"
             )
             return
         if depth > 50:
@@ -391,57 +403,76 @@ def resolve_config(
                 f"Slot tree depth limit (50) exceeded at '{slot_path}' (part '{part_name}')"
             )
             return
-        seen_visits.add(visit_key)
-        from_common = (part_name not in vehicle_parts) and (common_parts is not None and part_name in common_parts)
-        result.parts.append(
-            ResolvedPart(
-                name=part_name,
-                slot_path=slot_path,
-                slot_name=slot_name,
-                slot_description=slot_desc,
-                from_common=from_common,
-                file=part.file,
+        cur_vars = dict(inherited_vars) if inherited_vars else {}
+        cur_offsets = list(inherited_offsets) if inherited_offsets else []
+        active_parts.add(part_name)
+        try:
+            from_common = (part_name not in vehicle_parts) and (common_parts is not None and part_name in common_parts)
+            result.parts.append(
+                ResolvedPart(
+                    name=part_name,
+                    slot_path=slot_path,
+                    slot_name=slot_name,
+                    slot_description=slot_desc,
+                    from_common=from_common,
+                    file=part.file,
+                    slot_vars=dict(cur_vars),
+                )
             )
-        )
-        walked_parts.append((part, slot_path, slot_name, slot_desc))
+            walked_parts.append((part, slot_path, slot_name, slot_desc, cur_vars, cur_offsets))
 
-        # Collect variables defaults and merge components in pre-order DFS walk order
-        for vd in part.variables:
-            if vd.default is not None:
-                vars_dict[vd.name] = vd.default
-        if part.components:
-            merge_part_components(components, part.components)
+            # Collect variables defaults and merge components in pre-order DFS walk order
+            for vd in part.variables:
+                if vd.default is not None:
+                    vars_dict[vd.name] = vd.default
+            if part.components:
+                merge_part_components(components, part.components)
 
-        deduped_slots, dup_names = dedup_part_slots(part.slots)
-        for dup in dup_names:
-            result.duplicate_slot_warnings.append(f"Part '{part_name}' defines duplicate slot '{dup}' (kept last)")
+            deduped_slots, dup_names = dedup_part_slots(part.slots)
+            for dup in dup_names:
+                result.duplicate_slot_warnings.append(f"Part '{part_name}' defines duplicate slot '{dup}' (kept last)")
 
-        for slot in deduped_slots:
-            spath = f"{slot_path}{slot.name}/"
-            if spath in pc.by_path:
-                chosen = pc.by_path[spath]
-                used_path_keys.add(spath)
-            elif slot.name in pc.by_name:
-                chosen = pc.by_name[slot.name]
-            else:
-                chosen = slot.default
+            for slot in deduped_slots:
+                spath = f"{slot_path}{slot.name}/"
+                if spath in pc.by_path:
+                    chosen = pc.by_path[spath]
+                    used_path_keys.add(spath)
+                elif slot.name in pc.by_name:
+                    chosen = pc.by_name[slot.name]
+                else:
+                    chosen = slot.default
 
-            if not chosen or chosen == "none":
-                continue
+                if not chosen or chosen == "none":
+                    continue
 
-            if chosen not in pool:
-                if chosen not in result.missing_parts:
-                    result.missing_parts.append(chosen)
-                if fallback_on_missing_part:
-                    fb = resolve_missing_part_fallback(slot, chosen, pool)
-                    if fb:
-                        result.warnings.append(
-                            f"Missing part '{chosen}' in slot '{slot.name}'; falling back to default '{fb}'"
-                        )
-                        _walk(fb, spath, slot.name, slot.description, depth + 1)
-                continue
+                # Push slot-scoped variables (#57) and nodeOffset/nodeMove for this child subtree
+                slot_mods = slot.modifiers if isinstance(slot.modifiers, dict) else {}
+                raw_svars = slot_mods.get("variables")
+                child_vars = {**cur_vars, **raw_svars} if isinstance(raw_svars, dict) and raw_svars else cur_vars
+                child_offsets = cur_offsets
+                slot_off_items = [
+                    slot_mods[k]
+                    for k in ("nodeOffset", "nodeMove")
+                    if isinstance(slot_mods.get(k), dict)
+                ]
+                if slot_off_items:
+                    child_offsets = [*cur_offsets, *slot_off_items]
 
-            _walk(chosen, spath, slot.name, slot.description, depth + 1)
+                if chosen not in pool:
+                    if chosen not in result.missing_parts:
+                        result.missing_parts.append(chosen)
+                    if fallback_on_missing_part:
+                        fb = resolve_missing_part_fallback(slot, chosen, pool)
+                        if fb:
+                            result.warnings.append(
+                                f"Missing part '{chosen}' in slot '{slot.name}'; falling back to default '{fb}'"
+                            )
+                            _walk(fb, spath, slot.name, slot.description, depth + 1, child_vars, child_offsets)
+                    continue
+
+                _walk(chosen, spath, slot.name, slot.description, depth + 1, child_vars, child_offsets)
+        finally:
+            active_parts.discard(part_name)
 
     if main_part:
         _walk(main_part, "/", "main", "Main")
@@ -451,6 +482,28 @@ def resolve_config(
 
     result.path_keys_used = len(used_path_keys)
     result.unused_path_keys = sorted(set(pc.by_path) - used_path_keys)
+
+    def _eval_offset_chain(
+        off_chain: list[dict[str, Any]], scope_vars: dict[str, Any]
+    ) -> tuple[float, float, float]:
+        if not off_chain:
+            return (0.0, 0.0, 0.0)
+        ox = oy = oz = 0.0
+        for item in off_chain:
+            for axis_i, axis_k in enumerate(("x", "y", "z")):
+                if axis_k not in item:
+                    continue
+                val, w = eval_modifier_expr(item[axis_k], scope_vars, components)
+                if w:
+                    result.warnings.append(w)
+                if val is not None:
+                    if axis_i == 0:
+                        ox += val
+                    elif axis_i == 1:
+                        oy += val
+                    else:
+                        oz += val
+        return (ox, oy, oz)
 
     def _classify(mesh_name: str) -> str:
         if mesh_name in own_set:
@@ -464,14 +517,26 @@ def resolve_config(
     missing_seen: set[str] = set()
     other_seen: set[str] = set()
 
-    for part, slot_path, _slot_name, slot_desc in walked_parts:
+    for p_idx, (part, slot_path, _slot_name, slot_desc, p_slot_vars, p_off_chain) in enumerate(walked_parts):
+        # Slot-scoped variables (#57) are visible to this part's subtree without leaking to siblings
+        part_vars = {**vars_dict, **p_slot_vars} if p_slot_vars else vars_dict
+        p_offset = _eval_offset_chain(p_off_chain, part_vars)
+        result.parts[p_idx].node_offset = p_offset
+        has_nonzero_offset = any(abs(c) > 1e-6 for c in p_offset)
+
         for mref in part.meshes:
-            eval_mods = _evaluate_modifiers(mref.modifiers, vars_dict, components, result.warnings)
-            non_id = has_non_identity_modifiers(eval_mods) or has_non_identity_modifiers(mref.modifiers)
+            eval_mods = _evaluate_modifiers(mref.modifiers, part_vars, components, result.warnings)
+            ignore_off = bool(mref.modifiers.get("ignoreNodeOffset")) if isinstance(mref.modifiers, dict) else False
+            mesh_off = (0.0, 0.0, 0.0) if ignore_off else p_offset
+            non_id = (
+                has_non_identity_modifiers(eval_mods)
+                or has_non_identity_modifiers(mref.modifiers)
+                or (has_nonzero_offset and not ignore_off)
+            )
 
             if mref.is_expr:
                 result.expr_count += 1
-                cands, is_multi, expr_warns = eval_mesh_expr(mref.mesh, vars_dict, components, known_meshes)
+                cands, is_multi, expr_warns = eval_mesh_expr(mref.mesh, part_vars, components, known_meshes)
                 result.warnings.extend(expr_warns)
                 for idx, cand_name in enumerate(cands):
                     cat = _classify(cand_name)
@@ -490,6 +555,7 @@ def resolve_config(
                             slot_description=slot_desc,
                             modifiers=mref.modifiers,
                             evaluated_modifiers=eval_mods,
+                            node_offset=mesh_off,
                             needs_placement=(non_id or cat == "common"),
                             source_category=cat,
                             from_expression=True,
@@ -514,6 +580,7 @@ def resolve_config(
                         slot_description=slot_desc,
                         modifiers=mref.modifiers,
                         evaluated_modifiers=eval_mods,
+                        node_offset=mesh_off,
                         needs_placement=(non_id or cat == "common"),
                         source_category=cat,
                         from_expression=False,
@@ -521,4 +588,6 @@ def resolve_config(
                     )
                 )
 
+    result.resolved_vars = dict(vars_dict)
+    result.resolved_components = dict(components)
     return result
