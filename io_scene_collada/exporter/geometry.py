@@ -6,20 +6,21 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from ..collada_utils import (
     DOUBLE_SIDED_ATTR,
     KEEP_NORMALS_ATTR,
+    MESH_CONVERTIBLE_TYPES,
+    get_assigned_armature,
     get_geometry_id,
     get_material_id,
     get_mesh_copy,
 )
 from ..xml_writer import (
     encode_xml,
-    fmt_f32_array,
     fmt_int,
-    fmt_int_array,
 )
 
 if TYPE_CHECKING:
@@ -69,11 +70,15 @@ def _dedup_float_rows(arr_2d):
 
 class GeometryMixin:
     def _export_geometries(self) -> None:
+        geom_types = ("MESH", *MESH_CONVERTIBLE_TYPES)
         self.sw.open_element("library_geometries")
         for ob in self.export_set:
-            if ob.type != "MESH" or not ob.data:
+            if ob.type not in geom_types or not ob.data:
                 continue
             self._export_geometry_object(ob)
+        for proto_ob in getattr(self, "_coll_inst_protos", ()):
+            if proto_ob.type in geom_types and proto_ob.data:
+                self._export_geometry_object(proto_ob)
         self.sw.close_element()
 
     def _create_normals(
@@ -137,13 +142,7 @@ class GeometryMixin:
             n32[n32 == 0.0] = 0.0
 
             # Deduplicate preserving first-seen order (matches shared_normal_indices dict)
-            uniq, first_idx, inv = np.unique(n32, axis=0, return_index=True, return_inverse=True)
-            order = np.argsort(first_idx)
-            inv_map = np.empty_like(order)
-            inv_map[order] = np.arange(len(order), dtype=order.dtype)
-            normals_arr = uniq[order]
-            loop_norm_idx = inv_map[inv].astype(np.int32)
-            return normals_arr, loop_norm_idx
+            return _dedup_float_rows(n32)
 
         # Mixed flat + smooth faces: batch-fetch all arrays, single pass over polygons
         poly_normals = np.empty(n_polys * 3, dtype=np.float32)
@@ -201,6 +200,7 @@ class GeometryMixin:
         geom_name: str,
         include_loose_edges: bool = True,
         use_loop_triangles: bool = False,
+        is_morph_target: bool = False,
     ) -> None:
         import numpy as np
 
@@ -337,7 +337,7 @@ class GeometryMixin:
             if apply_glob:
                 p64 = pos_arr.reshape(vcount, 3).astype(np.float64)
                 pos_arr = (p64 @ gt_rot.T + gt_trans).astype(np.float32).ravel()
-        self._write_float_source_raw(pos_id, pos_arr_id, vcount, 3, ("X", "Y", "Z"), fmt_f32_array(pos_arr))
+        self._write_float_source_array(pos_id, pos_arr_id, vcount, 3, ("X", "Y", "Z"), pos_arr)
 
         # 2. Normals source
         nor_id = f"{geom_id}-normals"
@@ -345,8 +345,8 @@ class GeometryMixin:
         if apply_glob and len(normals_arr) > 0:
             n64 = normals_arr.astype(np.float64)
             normals_arr = (n64 @ gt_rot.T + gt_trans).astype(np.float32)
-        self._write_float_source_raw(
-            nor_id, nor_arr_id, len(normals_arr), 3, ("X", "Y", "Z"), fmt_f32_array(normals_arr)
+        self._write_float_source_array(
+            nor_id, nor_arr_id, len(normals_arr), 3, ("X", "Y", "Z"), normals_arr
         )
 
         dedupe_attrs = self.settings.deduplicate_attributes
@@ -372,20 +372,26 @@ class GeometryMixin:
                     uv_rows = uv_rows[emit_loops] if n_emit_loops > 0 else np.empty((0, 2), dtype=np.float32)
                 if dedupe_attrs and n_emit_loops > 0:
                     uniq_uv, uv_idx = _dedup_float_rows(uv_rows)
-                    self._write_float_source_raw(
-                        layer_id, f"{layer_id}-array", len(uniq_uv), 2, ("S", "T"), fmt_f32_array(uniq_uv)
+                    self._write_float_source_array(
+                        layer_id,
+                        f"{layer_id}-array",
+                        len(uniq_uv),
+                        2,
+                        ("S", "T"),
+                        uniq_uv,
+                        source_name=uvl.name,
                     )
                     uv_layer_indices.append((layer_id, set_idx, uv_idx))
                 else:
-                    self._write_float_source_raw(
-                        layer_id, f"{layer_id}-array", n_emit_loops, 2, ("S", "T"), fmt_f32_array(uv_rows)
+                    self._write_float_source_array(
+                        layer_id, f"{layer_id}-array", n_emit_loops, 2, ("S", "T"), uv_rows
                     )
 
         # 4. Vertex color sources (foreach_get)
         col_layer_indices: list[tuple[str, int, np.ndarray]] = []
         if has_color:
             for idx, attr in enumerate(byte_color_attrs):
-                layer_id = f"{geom_id}-colors-{attr.name}"
+                layer_id = f"{geom_id}-colors-{self.id_map.translate_id(attr.name)}"
                 is_point = attr.domain == "POINT"
                 src_count = vcount if is_point else n_loops
                 col_arr = np.empty(src_count * 4, dtype=np.float32)
@@ -408,24 +414,24 @@ class GeometryMixin:
                     col_rows = col_rows[emit_loops] if n_emit_loops > 0 else np.empty((0, 4), dtype=np.float32)
                 if dedupe_attrs and n_emit_loops > 0:
                     uniq_col, col_idx = _dedup_float_rows(col_rows)
-                    self._write_float_source_raw(
+                    self._write_float_source_array(
                         layer_id,
                         f"{layer_id}-array",
                         len(uniq_col),
                         4,
                         ("R", "G", "B", "A"),
-                        fmt_f32_array(uniq_col),
+                        uniq_col,
                         source_name=attr.name,
                     )
                     col_layer_indices.append((layer_id, idx, col_idx))
                 else:
-                    self._write_float_source_raw(
+                    self._write_float_source_array(
                         layer_id,
                         f"{layer_id}-array",
                         n_emit_loops,
                         4,
                         ("R", "G", "B", "A"),
-                        fmt_f32_array(col_rows),
+                        col_rows,
                         source_name=attr.name,
                     )
 
@@ -450,13 +456,18 @@ class GeometryMixin:
                     "input", None, [("semantic", "VERTEX"), ("source", f"#{verts_id}"), ("offset", "0")]
                 )
                 self.sw.open_element("p")
-                self.sw.append_text(fmt_int_array(loose_v))
+                self.sw.append_int_array(loose_v)
                 self.sw.close_element()
                 self.sw.close_element()
 
         # 7. Primitive lists (<triangles> or <polylist>)
         if n_polys > 0:
             mat_count = max(len(ob.material_slots), len(mesh.materials))
+            if mat_count == 0:
+                if mat_indices.any():
+                    mat_indices = np.zeros_like(mat_indices)
+            elif int(mat_indices.min()) < 0 or int(mat_indices.max()) >= mat_count:
+                mat_indices = np.clip(mat_indices, 0, mat_count - 1)
             loop_mat = np.repeat(mat_indices, loop_totals)
             tex_indices = None if dedupe_attrs else np.arange(n_emit_loops, dtype=np.int32)
             if mat_count > 0:
@@ -498,7 +509,78 @@ class GeometryMixin:
                 )
 
         self.sw.close_element()  # mesh
+        if self.settings.use_blender_profile and not is_morph_target:
+            geom_extras: list[tuple[str, str | None, str | None, str]] = []
+            # #76: Preserve FLOAT_COLOR type and POINT domain metadata
+            col_meta = [
+                [attr.name, attr.data_type, attr.domain]
+                for attr in byte_color_attrs
+                if (attr.data_type, attr.domain) != ("BYTE_COLOR", "CORNER")
+            ]
+            if col_meta:
+                geom_extras.append(
+                    ("color_attributes", None, "string", encode_xml(json.dumps(col_meta, separators=(",", ":"))))
+                )
+            # #75: Preserve non-bone vertex groups (and vertex groups on unskinned meshes)
+            ob_vgs = getattr(ob, "vertex_groups", None)
+            if ob_vgs and len(ob_vgs) > 0:
+                skin_bone_names: set[str] = set()
+                ob_arm = get_assigned_armature(ob)
+                if ob_arm is not None:
+                    skin_bone_names = {
+                        b.name
+                        for b in ob_arm.data.bones
+                        if not self.settings.deform_bones_only or b.use_deform
+                    }
+                non_bone_vg = {
+                    vg.index: vg.name for vg in ob_vgs if vg.name not in skin_bone_names
+                }
+                if non_bone_vg:
+                    vg_weights: dict[str, list[list[float | int]]] = {
+                        vg.name: [] for vg in ob_vgs if vg.name not in skin_bone_names
+                    }
+                    for vi, v in enumerate(mesh.vertices):
+                        for g in v.groups:
+                            gname = non_bone_vg.get(g.group)
+                            if gname is not None and g.weight > 0.0:
+                                vg_weights[gname].append([vi, round(float(g.weight), 6)])
+                    vg_payload = [[name, pairs] for name, pairs in vg_weights.items()]
+                    geom_extras.append(
+                        ("vertex_groups", None, "string", encode_xml(json.dumps(vg_payload, separators=(",", ":"))))
+                    )
+            if geom_extras:
+                self.sw.write_extra_technique("blender", geom_extras)
         self.sw.close_element()  # geometry
+
+    def _write_float_source_array(
+        self,
+        source_id: str,
+        array_id: str,
+        count: int,
+        stride: int,
+        params: tuple[str, ...],
+        arr,
+        source_name: str | None = None,
+        param_type: str = "float",
+    ) -> None:
+        attrs = [("id", source_id)]
+        if source_name:
+            attrs.append(("name", encode_xml(source_name)))
+        self.sw.open_element("source", attrs)
+        self.sw.open_element("float_array", [("id", array_id), ("count", fmt_int(count * stride))])
+        if count > 0 and stride > 0:
+            self.sw.append_f32_array(arr)
+        self.sw.close_element()
+        self.sw.open_element("technique_common")
+        self.sw.open_element(
+            "accessor",
+            [("source", f"#{array_id}"), ("count", fmt_int(count)), ("stride", fmt_int(stride))],
+        )
+        for p in params:
+            self.sw.write_element("param", None, [("name", p), ("type", param_type)])
+        self.sw.close_element()
+        self.sw.close_element()
+        self.sw.close_element()
 
     def _write_float_source_raw(
         self,
@@ -580,7 +662,7 @@ class GeometryMixin:
         prim_tag = "triangles" if is_triangulated else "polylist"
         attrs: list[tuple[str, str]] = []
         if ma is not None:
-            mat_id = self.id_map.translate_id(get_material_id(self.id_map, ma))
+            mat_id = get_material_id(self.id_map, ma)
             attrs.append(("material", mat_id))
         attrs.append(("count", fmt_int(len(sel_vcounts))))
 
@@ -641,7 +723,7 @@ class GeometryMixin:
             if has_color:
                 col_offset = "3" if has_uvs else "2"
                 for idx, attr in enumerate(byte_color_attrs):
-                    layer_id = f"{geom_id}-colors-{attr.name}"
+                    layer_id = f"{geom_id}-colors-{self.id_map.translate_id(attr.name)}"
                     self.sw.write_element(
                         "input",
                         None,
@@ -655,7 +737,7 @@ class GeometryMixin:
 
         if not is_triangulated:
             self.sw.open_element("vcount")
-            self.sw.append_text(fmt_int_array(sel_vcounts) + " ")
+            self.sw.append_int_array(sel_vcounts, trailing_space=True)
             self.sw.close_element()
 
         # Vectorized <p> assembly
@@ -687,7 +769,7 @@ class GeometryMixin:
         p_arr = np.column_stack(cols)
 
         self.sw.open_element("p")
-        self.sw.append_text(fmt_int_array(p_arr))
+        self.sw.append_int_array(p_arr)
         self.sw.close_element()
         self.sw.close_element()
 
@@ -747,10 +829,12 @@ class GeometryMixin:
         geom_name = encode_xml(ob.data.name if is_shared_inst else ob.name)
 
         use_loop_tris = self.settings.triangulate and not self.settings.keep_quads and self.settings.keep_normals
+        sk = getattr(ob.data, "shape_keys", None)
         has_morphs = (
-            self.settings.include_shapekeys
-            and ob.data.shape_keys is not None
-            and len(ob.data.shape_keys.key_blocks) > 1
+            ob.type == "MESH"
+            and self.settings.include_shapekeys
+            and sk is not None
+            and len(sk.key_blocks) > 1
         )
         mesh, needs_free = get_mesh_copy(
             self.depsgraph,
@@ -764,6 +848,10 @@ class GeometryMixin:
         )
         if needs_free:
             self._temp_meshes.append(mesh)
+        if ob.type != "MESH" and len(mesh.vertices) == 0:
+            self._empty_convertible_ptrs.add(ob.as_pointer())
+            self.warnings.append(f"Skipped '{ob.name}' ({ob.type}): evaluated to empty mesh")
+            return
 
         eval_morphs_via_depsgraph = (
             has_morphs
@@ -858,6 +946,7 @@ class GeometryMixin:
                         encode_xml(kb.name),
                         include_loose_edges=False,
                         use_loop_triangles=use_loop_tris,
+                        is_morph_target=True,
                     )
             finally:
                 for k, val, mute, smin, smax in saved_state:
@@ -906,4 +995,5 @@ class GeometryMixin:
                     encode_xml(kb.name),
                     include_loose_edges=False,
                     use_loop_triangles=use_loop_tris,
+                    is_morph_target=True,
                 )

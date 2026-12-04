@@ -13,10 +13,11 @@ from typing import TYPE_CHECKING
 import bpy
 import numpy as np
 
-from ..beamng_materials import alt_image_refs, lookup_material_color_maps
+from ..beamng_materials import alt_image_refs, iter_material_lookup_keys, lookup_material_color_maps
 from .xml_parse import (
     _find_child,
     _find_children,
+    _parse_extra_blender,
     _parse_floats,
     _safe_float,
     _uri_to_local_id,
@@ -79,14 +80,17 @@ class MaterialsMixin:
                     self.images_by_id[img_id] = ima
                     continue
             if self._archive_zf is not None:
-                ima = self._load_archive_image(raw_ref)
+                ima = self._load_archive_image(raw_ref, warn_missing=(self._beamng_mat_ctx is None))
                 if ima is not None:
                     self.images_by_id[img_id] = ima
                 continue
 
             workpath = self._resolve_image_path(raw_ref)
             if workpath is None:
-                self.warnings.append(f"Missing texture: {os.path.basename(_uri_to_native_path(raw_ref)) or raw_ref}")
+                if self._beamng_mat_ctx is None:
+                    self.warnings.append(
+                        f"Missing texture: {os.path.basename(_uri_to_native_path(raw_ref)) or raw_ref}"
+                    )
                 continue
             try:
                 ima = bpy.data.images.load(workpath, check_existing=True)
@@ -132,6 +136,11 @@ class MaterialsMixin:
     def _try_apply_beamng_material_texture(self, ma: Material, mat_name: str, mat_id: str) -> None:
         """If a material has no Base Color texture yet, look up colorMap/baseColorMap from main.materials.json."""
         if self._beamng_mat_ctx is not None:
+            if "invis" in iter_material_lookup_keys(mat_name, mat_id):
+                from ..beamng.pbr_nodes import apply_beamng_invis_material
+
+                apply_beamng_invis_material(ma)
+                return
             glow_target = self._beamng_mat_ctx.resolve_glow_target(mat_name, mat_id)
             if glow_target is not None:
                 ma["beamng_glow_source"] = glow_target
@@ -231,11 +240,13 @@ class MaterialsMixin:
                 if src is not None and src.text:
                     sampler_to_surface[sid] = src.text.strip()
 
-        def resolve_texture_image(tex_elem: ET.Element):
-            tex_ref = tex_elem.attrib.get("texture", "")
+        def resolve_texture_ref(tex_ref: str):
             surf_ref = sampler_to_surface.get(tex_ref, tex_ref)
             img_id = surface_to_img.get(surf_ref, surf_ref)
             return self.images_by_id.get(img_id)
+
+        def resolve_texture_image(tex_elem: ET.Element):
+            return resolve_texture_ref(tex_elem.attrib.get("texture", ""))
 
         tech = _find_child(profile, "technique")
         if tech is None:
@@ -307,6 +318,7 @@ class MaterialsMixin:
 
         # Emission
         em = _find_child(shader_elem, "emission")
+        has_emit_tex = False
         if em is not None:
             tex = _find_child(em, "texture")
             col_el = _find_child(em, "color")
@@ -316,13 +328,23 @@ class MaterialsMixin:
                 if ima is not None and ec_sock is not None:
                     tn = add_tex_node(ima, "Emission Color")
                     ntree.links.new(tn.outputs["Color"], ec_sock)
+                    has_emit_tex = True
             elif col_el is not None and ec_sock is not None:
                 c = _parse_floats(col_el.text)
                 if len(c) >= 3:
                     a = c[3] if len(c) >= 4 else 1.0
                     ec_sock.default_value = (c[0], c[1], c[2], a)
-            # Match Blender 4.5.1 Materials.cpp:353-356 where Emission Strength
-            # remained at default 0.0 on imported Principled BSDF nodes.
+
+        blender_extras = _parse_extra_blender(eff_elem)
+        blender_extras.update(_parse_extra_blender(profile))
+        es_sock = shader_node.inputs.get("Emission Strength")
+        if es_sock is not None:
+            if "emission_strength" in blender_extras:
+                es_val = _safe_float(blender_extras["emission_strength"], 0.0)
+                if es_val >= 0.0:
+                    es_sock.default_value = es_val
+            elif has_emit_tex:
+                es_sock.default_value = 1.0
 
         # IOR
         ior_el = _find_child(shader_elem, "index_of_refraction")
@@ -410,6 +432,55 @@ class MaterialsMixin:
                 if len(c) >= 3:
                     add_rgb_node(c, "Ambient")
 
+        # #49 & #69: Roughness map / value (and <shininess> fallback for external DCCs)
+        rough_sock = shader_node.inputs.get("Roughness")
+        if rough_sock is not None:
+            rough_linked = False
+            if "roughness_map" in blender_extras:
+                ima = resolve_texture_ref(blender_extras["roughness_map"])
+                if ima is not None:
+                    try:
+                        ima.colorspace_settings.name = "Non-Color"
+                    except Exception:
+                        pass
+                    tn = add_tex_node(ima, "Roughness")
+                    ntree.links.new(tn.outputs["Color"], rough_sock)
+                    rough_linked = True
+            if not rough_linked and "roughness" in blender_extras:
+                rval = _safe_float(blender_extras["roughness"], -1.0)
+                if 0.0 <= rval <= 1.0:
+                    rough_sock.default_value = rval
+                    ma.roughness = rval
+
+        # #69: Normal / Bump map from FCOLLADA / OpenCOLLADA / MAX3D <extra><technique><bump>
+        norm_sock = shader_node.inputs.get("Normal")
+        if norm_sock is not None:
+            bump_tex = None
+            for parent_el in (tech, profile, eff_elem):
+                for ex in _find_children(parent_el, "extra"):
+                    for tq in _find_children(ex, "technique"):
+                        bump_el = _find_child(tq, "bump")
+                        if bump_el is not None:
+                            bump_tex = _find_child(bump_el, "texture")
+                            if bump_tex is not None:
+                                break
+                    if bump_tex is not None:
+                        break
+                if bump_tex is not None:
+                    break
+            if bump_tex is not None:
+                ima = resolve_texture_image(bump_tex)
+                if ima is not None:
+                    try:
+                        ima.colorspace_settings.name = "Non-Color"
+                    except Exception:
+                        pass
+                    tn = add_tex_node(ima, "Normal")
+                    nm = ntree.nodes.new("ShaderNodeNormalMap")
+                    nm.location = (-150, tn.location.y)
+                    ntree.links.new(tn.outputs["Color"], nm.inputs["Color"])
+                    ntree.links.new(nm.outputs["Normal"], norm_sock)
+
     def _apply_material_bindings(self, inst_elem: ET.Element, ob: Object, geom_id: str) -> None:
         bm = _find_child(inst_elem, "bind_material")
         if bm is None:
@@ -419,27 +490,38 @@ class MaterialsMixin:
             return
         mat_prims = self.mesh_mat_prims.get(geom_id, {})
         mesh: Mesh = ob.data
+        sym_slots = self.mesh_sym_slots.setdefault(geom_id, {})
 
         n_polys = len(mesh.polygons)
-        mat_idx_arr = np.zeros(n_polys, dtype=np.int32)
+        mat_idx_arr: np.ndarray | None = None
         has_mat_assign = False
-        for idx, im in enumerate(_find_children(tc, "instance_material")):
+        for im in _find_children(tc, "instance_material"):
             sym = im.attrib.get("symbol", "")
             target_id = _uri_to_local_id(im.attrib.get("target"))
             ma = self.materials_by_id.get(target_id)
             if ma is None:
                 continue
-            if len(ob.material_slots) <= idx:
+            is_new_sym = sym not in sym_slots
+            if is_new_sym:
+                slot_idx = len(sym_slots)
+                sym_slots[sym] = slot_idx
+            else:
+                slot_idx = sym_slots[sym]
+            while len(ob.material_slots) <= slot_idx:
                 ob.data.materials.append(None)
-            ob.material_slots[idx].link = "OBJECT"
-            ob.material_slots[idx].material = ma
-            face_ids = mat_prims.get(sym)
-            if face_ids is not None and face_ids.size > 0:
-                valid_ids = face_ids[face_ids < n_polys]
-                if valid_ids.size > 0:
-                    mat_idx_arr[valid_ids] = idx
-                    has_mat_assign = True
-        if has_mat_assign and n_polys > 0:
+            ob.material_slots[slot_idx].link = "OBJECT"
+            ob.material_slots[slot_idx].material = ma
+            if is_new_sym and n_polys > 0:
+                face_ids = mat_prims.get(sym)
+                if face_ids is not None and face_ids.size > 0:
+                    valid_ids = face_ids[face_ids < n_polys]
+                    if valid_ids.size > 0:
+                        if mat_idx_arr is None:
+                            mat_idx_arr = np.empty(n_polys, dtype=np.int32)
+                            mesh.polygons.foreach_get("material_index", mat_idx_arr)
+                        mat_idx_arr[valid_ids] = slot_idx
+                        has_mat_assign = True
+        if has_mat_assign and mat_idx_arr is not None:
             mesh.polygons.foreach_set("material_index", mat_idx_arr)
 
     def _optimize_material_assignments(self) -> None:

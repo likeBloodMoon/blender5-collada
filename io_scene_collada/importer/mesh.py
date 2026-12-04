@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import xml.etree.ElementTree as ET
 from typing import TYPE_CHECKING
@@ -18,6 +19,7 @@ from ..collada_utils import DOUBLE_SIDED_ATTR, resolve_duplicate_faces
 from .xml_parse import (
     _find_child,
     _find_children,
+    _parse_extra_blender,
     _parse_f32_np,
     _parse_i32_np,
     _slice_accessor_array,
@@ -34,16 +36,25 @@ class MeshMixin:
         for geom_elem in _find_children(lib, "geometry"):
             geom_id = geom_elem.attrib.get("id", "")
             if self._allowed_geom_ids is not None and geom_id not in self._allowed_geom_ids:
+                geom_elem.clear()
                 continue
             geom_name = geom_elem.attrib.get("name") or geom_id
             mesh_elem = _find_child(geom_elem, "mesh")
             if mesh_elem is None:
+                geom_elem.clear()
                 continue
-            self._read_mesh(geom_id, geom_name, mesh_elem)
+            geom_extras = _parse_extra_blender(geom_elem)
+            self._read_mesh(geom_id, geom_name, mesh_elem, geom_extras)
+            geom_elem.clear()
+        lib.clear()
 
-    def _read_mesh(self, geom_id: str, geom_name: str, mesh_elem: ET.Element) -> None:
-        import numpy as np
-
+    def _read_mesh(
+        self,
+        geom_id: str,
+        geom_name: str,
+        mesh_elem: ET.Element,
+        geom_extras: dict[str, str] | None = None,
+    ) -> None:
         # Parse all <source> elements with C-speed parser
         sources: dict[str, tuple[np.ndarray, int, str]] = {}
         for src in _find_children(mesh_elem, "source"):
@@ -57,6 +68,7 @@ class MeshMixin:
                     self.warnings,
                     f"<float_array id='{fa_id}'> of geometry '{geom_name}'",
                 )
+                fa.text = None
                 if vals is None:
                     return
             else:
@@ -175,6 +187,8 @@ class MeshMixin:
             uv_inputs: list[tuple[str, int]] = []
             col_inputs: list[tuple[str, str, int]] = []
 
+            seen_uv_ids: set[str] = set()
+            seen_col_names: set[str] = set()
             for sem, src_id, off, _iset in inputs:
                 if sem == "VERTEX":
                     vert_off = off
@@ -182,6 +196,9 @@ class MeshMixin:
                     norm_off = off
                     norm_src_id = src_id
                 elif sem == "TEXCOORD":
+                    if src_id in seen_uv_ids:
+                        continue
+                    seen_uv_ids.add(src_id)
                     if src_id not in uv_chunks:
                         uv_chunks[src_id] = (
                             [np.zeros((total_loops, 2), dtype=np.float32)] if total_loops > 0 else []
@@ -191,6 +208,9 @@ class MeshMixin:
                 elif sem == "COLOR":
                     sname = sources[src_id][2] if src_id in sources else src_id
                     cname = extract_vcolname(src_id, sname)
+                    if cname in seen_col_names:
+                        continue
+                    seen_col_names.add(cname)
                     if cname not in col_chunks:
                         col_chunks[cname] = (
                             [np.ones((total_loops, 4), dtype=np.float32)] if total_loops > 0 else []
@@ -205,6 +225,7 @@ class MeshMixin:
                 p_el = _find_child(child, "p")
                 if p_el is not None and p_el.text:
                     p_arr = _parse_i32_np(p_el.text, self.warnings, f"<lines>/<p> of geometry '{geom_name}'")
+                    p_el.text = None
                     if p_arr is None:
                         continue
                     cnt = p_arr.size // (2 * num_inputs)
@@ -225,6 +246,7 @@ class MeshMixin:
                 p_el = _find_child(child, "p")
                 if p_el is not None and p_el.text:
                     p_raw = _parse_i32_np(p_el.text, self.warnings, f"<triangles>/<p> of geometry '{geom_name}'")
+                    p_el.text = None
                     if p_raw is None:
                         continue
                     tri_count = p_raw.size // (3 * num_inputs)
@@ -236,6 +258,7 @@ class MeshMixin:
                 p_el = _find_child(child, "p")
                 if vc_el is not None and vc_el.text:
                     vc_raw = _parse_i32_np(vc_el.text, self.warnings, f"<polylist>/<vcount> of geometry '{geom_name}'")
+                    vc_el.text = None
                     if vc_raw is None or vc_raw.size == 0:
                         continue
                     if p_el is None or not p_el.text:
@@ -247,6 +270,7 @@ class MeshMixin:
                             )
                         continue
                     p_raw = _parse_i32_np(p_el.text, self.warnings, f"<polylist>/<p> of geometry '{geom_name}'")
+                    p_el.text = None
                     if p_raw is None:
                         continue
                     n_tuples = p_raw.size // num_inputs
@@ -614,6 +638,13 @@ class MeshMixin:
             total_faces += prim_face_count
             total_loops += prim_loop_count
 
+        # Preserve <source name="..."> for UV layers before releasing raw arrays (#49, #78)
+        uv_source_names: dict[str, str] = {
+            u_id: sources[u_id][2] for u_id in uv_set_order if u_id in sources
+        }
+        # Release raw <source> arrays now that per-loop attribute chunks are built (#78)
+        sources.clear()
+
         if invalid_vcount_total > 0:
             self.warnings.append(
                 f"Geometry '{geom_name}': {invalid_vcount_total} invalid faces with fewer than 3 vertices skipped"
@@ -719,6 +750,7 @@ class MeshMixin:
 
             # Step 2: Resolve exact duplicates, double-sided pairs, and differing-attribute overlays (#26)
             n_exact_dups = 0
+            extra_vert_src: np.ndarray | None = None
             if total_faces > 1:
                 uv_list = [uv_arrays[u_id] for u_id in uv_set_order if u_id in uv_arrays and len(uv_arrays[u_id]) == total_loops]
                 col_list = [col_arrays[cn] for cn in col_set_order if cn in col_arrays and len(col_arrays[cn]) == total_loops]
@@ -731,7 +763,7 @@ class MeshMixin:
                     _n_ds,
                     _n_layered,
                     n_exact_dups,
-                    _extra_src,
+                    extra_vert_src,
                 ) = resolve_duplicate_faces(
                     verts_arr,
                     all_loop_verts,
@@ -839,7 +871,11 @@ class MeshMixin:
                 if len(uv_arr) == cur_n_loops:
                     if not np.isfinite(uv_arr).all():
                         uv_arr = np.where(np.isfinite(uv_arr), uv_arr, np.float32(0.0))
-                    uv_name = f"UV{uv_idx}" if (rename_uvs and uv_idx < 2) else u_id
+                    uv_name = (
+                        f"UV{uv_idx}"
+                        if (rename_uvs and uv_idx < 2)
+                        else uv_source_names.get(u_id, u_id)
+                    )
                     uv_layer = me.uv_layers.new(name=uv_name)
                     if uv_layer is not None:
                         uv_layer.data.foreach_set("uv", uv_arr.ravel())
@@ -848,7 +884,21 @@ class MeshMixin:
                         if uv_attr is not None:
                             uv_attr.data.foreach_set("vector", uv_arr.ravel())
 
-            # Color Attributes (foreach_set): use FLOAT_COLOR (sRGB -> linear) when HDR values > 1.0 are present
+            # Parse optional #76 color attribute type/domain metadata from Blender <extra>
+            col_meta_map: dict[str, tuple[str, str]] = {}
+            if geom_extras and "color_attributes" in geom_extras:
+                try:
+                    raw_meta = json.loads(geom_extras["color_attributes"])
+                    if isinstance(raw_meta, list):
+                        for item in raw_meta:
+                            if isinstance(item, list) and len(item) == 3:
+                                cname, dtype, dom = str(item[0]), str(item[1]), str(item[2])
+                                if dtype in ("BYTE_COLOR", "FLOAT_COLOR") and dom in ("CORNER", "POINT"):
+                                    col_meta_map[cname] = (dtype, dom)
+                except (ValueError, TypeError):
+                    pass
+
+            # Color Attributes (foreach_set): preserve FLOAT_COLOR / POINT (#76) & HDR > 1.0
             for cn in col_set_order:
                 c_arr = col_arrays.get(cn)
                 if c_arr is None:
@@ -856,19 +906,37 @@ class MeshMixin:
                 if len(c_arr) == cur_n_loops:
                     if not np.isfinite(c_arr).all():
                         c_arr = np.where(np.isfinite(c_arr), c_arr, np.float32(0.0))
-                    if cur_n_loops > 0 and float(c_arr.max()) > 1.0:
-                        lin = c_arr.astype(np.float32, copy=True)
+                    req_type, req_domain = col_meta_map.get(cn, ("BYTE_COLOR", "CORNER"))
+                    use_point = (
+                        req_domain == "POINT"
+                        and len(me.vertices) > 0
+                        and all_loop_verts is not None
+                        and len(all_loop_verts) == cur_n_loops
+                    )
+                    if use_point:
+                        target_arr = np.zeros((len(me.vertices), 4), dtype=np.float32)
+                        target_arr[:, 3] = 1.0
+                        target_arr[all_loop_verts] = c_arr
+                        domain = "POINT"
+                    else:
+                        target_arr = c_arr
+                        domain = "CORNER"
+                    use_float = req_type == "FLOAT_COLOR" or (
+                        len(target_arr) > 0 and float(target_arr.max()) > 1.0
+                    )
+                    if use_float:
+                        lin = target_arr.astype(np.float32, copy=True)
                         rgb = np.maximum(lin[:, :3], np.float32(0.0))
                         lin[:, :3] = np.where(
                             rgb <= 0.04045,
                             rgb / 12.92,
                             np.power((rgb + 0.055) / 1.055, 2.4),
                         ).astype(np.float32, copy=False)
-                        cattr = me.color_attributes.new(name=cn, type="FLOAT_COLOR", domain="CORNER")
+                        cattr = me.color_attributes.new(name=cn, type="FLOAT_COLOR", domain=domain)
                         cattr.data.foreach_set("color", lin.ravel())
                     else:
-                        cattr = me.color_attributes.new(name=cn, type="BYTE_COLOR", domain="CORNER")
-                        cattr.data.foreach_set("color_srgb", c_arr.ravel())
+                        cattr = me.color_attributes.new(name=cn, type="BYTE_COLOR", domain=domain)
+                        cattr.data.foreach_set("color_srgb", target_arr.ravel())
 
             # Custom normals / Clean sharp edges from normals
             if all_loop_normals is not None and len(all_loop_normals) == cur_n_loops and len(all_loop_normals) > 0:
@@ -899,6 +967,27 @@ class MeshMixin:
         me.update()
         self.meshes_by_id[geom_id] = me
         self.mesh_mat_prims[geom_id] = mat_prims
+        # #75: Parse non-bone vertex groups from Blender <extra>
+        if geom_extras and "vertex_groups" in geom_extras:
+            try:
+                raw_vgs = json.loads(geom_extras["vertex_groups"])
+                if isinstance(raw_vgs, list):
+                    parsed_vgs: list[tuple[str, list[tuple[int, float]]]] = []
+                    for item in raw_vgs:
+                        if isinstance(item, list) and len(item) == 2 and isinstance(item[1], list):
+                            gname = str(item[0])
+                            pairs = [
+                                (int(p[0]), float(p[1]))
+                                for p in item[1]
+                                if isinstance(p, list) and len(p) == 2
+                            ]
+                            parsed_vgs.append((gname, pairs))
+                    if parsed_vgs:
+                        self.mesh_extra_vgroups[geom_id] = parsed_vgs
+            except (ValueError, TypeError):
+                pass
+        if total_faces > 0 and extra_vert_src is not None and extra_vert_src.size > 0:
+            self.mesh_extra_vert_src[geom_id] = extra_vert_src
 
     @staticmethod
     def _apply_sharp_edges_from_normals(
@@ -1001,3 +1090,23 @@ class MeshMixin:
         if se is None:
             se = me.attributes.new(name="sharp_edge", type="BOOLEAN", domain="EDGE")
         se.data.foreach_set("value", sharp_flags)
+
+    def _apply_extra_vertex_groups(self, ob, geom_id: str) -> None:
+        extra_vgs = self.mesh_extra_vgroups.get(geom_id)
+        if not extra_vgs or ob.type != "MESH":
+            return
+        n_verts = len(ob.data.vertices)
+        extra_src = self.mesh_extra_vert_src.get(geom_id)
+        dup_by_src: dict[int, list[int]] = {}
+        if extra_src is not None and extra_src.size > 0:
+            n_base = n_verts - int(extra_src.size)
+            for k, src_vi in enumerate(extra_src.tolist()):
+                dup_by_src.setdefault(int(src_vi), []).append(n_base + k)
+        for gname, pairs in extra_vgs:
+            vg = ob.vertex_groups.get(gname) or ob.vertex_groups.new(name=gname)
+            for vi, w in pairs:
+                if 0 <= vi < n_verts:
+                    vg.add([vi], w, "REPLACE")
+                    dups = dup_by_src.get(vi)
+                    if dups:
+                        vg.add(dups, w, "REPLACE")

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,7 @@ from mathutils import Euler, Matrix, Vector
 
 from ..collada_utils import (
     LIMITED_PRECISION,
+    assigned_action_has_keyframes,
     bc_add_global_transform_mat,
     bc_add_global_transform_vec,
     bc_apply_global_transform_mat,
@@ -35,7 +37,9 @@ if TYPE_CHECKING:
     from bpy.types import Bone, Object
 
 def _get_object_local_matrix(ob: Object) -> Matrix:
-    """Match BKE_object_matrix_local_get(ob, mat)."""
+    """Match BKE_object_matrix_local_get(ob, mat), guarding singular/zero-scale parents (#74)."""
+    if ob.parent is not None and ob.parent_type == "OBJECT" and abs(ob.parent.matrix_world.determinant()) < 1e-12:
+        return ob.matrix_parent_inverse @ ob.matrix_basis
     return ob.matrix_local.copy()
 
 
@@ -106,7 +110,7 @@ class RigMixin:
             self.depsgraph,
             ob,
             self.settings.apply_modifiers,
-            self.settings.triangulate,
+            False,
             keep_normals=False,
             keep_quads=self.settings.keep_quads,
             eval_mode=self.settings.export_mesh_type,
@@ -117,6 +121,7 @@ class RigMixin:
         has_any_weights = any(len(v.groups) > 0 for v in mesh.vertices)
         if not has_any_weights:
             return
+        self._exported_skin_ptrs.add(ob.as_pointer())
 
         controller_id = get_controller_id(self.id_map, ob_arm, ob)
         controller_name = encode_xml(ob_arm.name)
@@ -140,11 +145,15 @@ class RigMixin:
         joint_index_by_vg: list[int] = []
         for vg in ob.vertex_groups:
             bone = arm.bones.get(vg.name)
-            if bone is not None:
+            if bone is not None and self._can_export_bone(bone):
                 joint_index_by_vg.append(len(bone_vgroups))
                 bone_vgroups.append((vg.index, bone))
             else:
                 joint_index_by_vg.append(-1)
+        if bone_vgroups:
+            self._skinned_bones_by_arm.setdefault(ob_arm.as_pointer(), set()).update(
+                b.name for _, b in bone_vgroups
+            )
 
         # 1. Joints Name_array source
         joints_src_id = f"{controller_id}-joints"
@@ -177,7 +186,7 @@ class RigMixin:
             world = arm_world @ bind_mat
             if not has_bindmat and self.settings.apply_global_orientation:
                 world = bc_apply_global_transform_mat(world, self.settings.global_transform)
-            inv_world = world.inverted()
+            inv_world = world.inverted_safe()
             flat = matrix_to_dae_flat(inv_world, self.settings.limit_precision)
             for fv in flat:
                 bind_vals.append(fmt_f32(fv))
@@ -299,13 +308,30 @@ class RigMixin:
         self.sw.write_element("input", None, [("semantic", "MORPH_WEIGHT"), ("source", f"#{weights_id}")])
         self.sw.close_element()
 
+        # #49: Preserve non-default shape key slider ranges and relative keys
+        if self.settings.use_blender_profile:
+            basis = key.key_blocks[0]
+            use_rel = bool(key.use_relative)
+            sk_meta = []
+            for kb in kbs:
+                rel_name = (
+                    kb.relative_key.name
+                    if (use_rel and kb.relative_key is not None and kb.relative_key != basis)
+                    else ""
+                )
+                if abs(kb.slider_min) > 1e-6 or abs(kb.slider_max - 1.0) > 1e-6 or rel_name:
+                    sk_meta.append([kb.name, float(kb.slider_min), float(kb.slider_max), rel_name])
+            if sk_meta:
+                self.sw.write_extra_technique(
+                    "blender",
+                    [("shape_keys", None, "string", encode_xml(json.dumps(sk_meta, separators=(",", ":"))))],
+                )
+
         self.sw.close_element()  # morph
         self.sw.close_element()  # controller
 
     def _write_instance_controller(self, ob: Object, ob_arm: Object) -> bool:
-        if len(ob.vertex_groups) == 0:
-            return False
-        if not any(len(v.groups) > 0 for v in ob.data.vertices):
+        if ob.as_pointer() not in self._exported_skin_ptrs:
             return False
         controller_id = get_controller_id(self.id_map, ob_arm, ob)
         self.sw.open_element("instance_controller", [("url", f"#{controller_id}")])
@@ -370,7 +396,7 @@ class RigMixin:
 
         self.sw.open_element("node", [("id", node_id), ("name", node_name), ("sid", node_sid), ("type", "JOINT")])
 
-        # Bone transform
+        # Bone transform: carry static armature pose on joint nodes while INV_BIND_MATRIX holds bind pose (#73)
         mat = get_bone_property_matrix(bone, "rest_mat")
         has_restmat = mat is not None
         if not has_restmat:
@@ -379,10 +405,32 @@ class RigMixin:
                 mat = bone_rest.copy()
             else:
                 parent_rest = _create_restpose_mat(self.settings, bone.parent, bone.parent.matrix_local, True)
-                mat = parent_rest.inverted() @ bone_rest
+                mat = parent_rest.inverted_safe() @ bone_rest
+
+            # Use current pose matrix when bone has INV_BIND_MATRIX and armature has no keyframes (#73)
+            if (
+                not self.settings.keep_bind_info
+                and ob_arm.pose is not None
+                and ob_arm.data.pose_position == "POSE"
+                and bone.name in self._skinned_bones_by_arm.get(ob_arm.as_pointer(), ())
+                and not (self.settings.include_animations and assigned_action_has_keyframes(ob_arm.animation_data))
+            ):
+                pchan = ob_arm.pose.bones.get(bone.name)
+                if pchan is not None:
+                    if self._is_bone_export_root(bone):
+                        pose_mat = pchan.matrix.copy()
+                    else:
+                        p_pchan = ob_arm.pose.bones.get(bone.parent.name) if bone.parent else None
+                        pose_mat = (
+                            p_pchan.matrix.inverted_safe() @ pchan.matrix
+                            if p_pchan is not None
+                            else pchan.matrix.copy()
+                        )
+                    if max(abs(pose_mat[r][c] - mat[r][c]) for r in range(4) for c in range(4)) > 1e-6:
+                        mat = pose_mat
 
             if self.settings.open_sim:
-                work = bone_rest.to_3x3().to_4x4().inverted()
+                work = bone_rest.to_3x3().to_4x4().inverted_safe()
                 mat = mat @ work
                 if not self._is_bone_export_root(bone):
                     pwork = parent_rest.to_3x3().to_4x4()
@@ -424,6 +472,8 @@ class RigMixin:
             bcolls = [bc.name for bc in bone.collections]
             if bcolls:
                 extras.append(("collections", None, "string", encode_xml("\n".join(bcolls))))
+            if not bone.use_deform:
+                extras.append(("use_deform", "use_deform", "bool", "0"))
             # Roll from bone local matrix
             _, roll = bone.AxisRollFromMatrix(bone.matrix_local.to_3x3())
             if abs(roll) > 1e-7:

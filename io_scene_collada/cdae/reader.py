@@ -17,6 +17,7 @@ Format layout verified from:
 from __future__ import annotations
 
 import io
+import math
 import os
 import struct
 from dataclasses import dataclass, field
@@ -112,6 +113,9 @@ class CdaeMaterial:
     detail_map: int = 0
     detail_scale: float = 1.0
     reflection_amount: float = 0.0
+    pbr_base_color: tuple[float, float, float, float] | None = None
+    pbr_roughness: float | None = None
+    pbr_metallic: float | None = None
 
 
 @dataclass
@@ -180,6 +184,7 @@ class CdaeShape:
     num_sequences: int
     materials: list[CdaeMaterial]
     warnings: list[str] = field(default_factory=list)
+    infos: list[str] = field(default_factory=list)
 
 
 def _decompress_zstd_bounded(compressed: bytes) -> bytes:
@@ -224,6 +229,7 @@ class _BodyStream:
 
     def __init__(self, data: bytes) -> None:
         self.mp = MsgPackReader(data)
+        self.blenux_empty_vec: bool = False
 
     def read_int(self, label: str) -> int:
         val = self.mp.read(zero_copy_bin=False)
@@ -231,7 +237,7 @@ class _BodyStream:
             raise CdaeError(f"{label}: expected int, got bool")
         if isinstance(val, int):
             return val
-        if isinstance(val, float) and abs(val - round(val)) < 1e-9:
+        if isinstance(val, float) and math.isfinite(val) and abs(val - round(val)) < 1e-9:
             return int(round(val))
         raise CdaeError(f"{label}: expected int, got {type(val).__name__}")
 
@@ -260,7 +266,12 @@ class _BodyStream:
         if isinstance(val, list):
             if len(val) != 3:
                 raise CdaeError(f"{label}: expected 3 floats, got list of {len(val)}")
-            return (float(val[0]), float(val[1]), float(val[2]))
+            try:
+                if any(isinstance(v, bool) for v in val):
+                    raise TypeError("bool")
+                return (float(val[0]), float(val[1]), float(val[2]))
+            except (TypeError, ValueError) as exc:
+                raise CdaeError(f"{label}: expected numeric Point3F elements") from exc
         if isinstance(val, (bytes, memoryview)):
             if len(val) != 12:
                 raise CdaeError(f"{label}: expected 12 bytes for Point3F, got {len(val)}")
@@ -273,7 +284,12 @@ class _BodyStream:
         if isinstance(val, list):
             if len(val) != 6:
                 raise CdaeError(f"{label}: expected 6 floats, got list of {len(val)}")
-            return tuple(float(v) for v in val)  # type: ignore[return-value]
+            try:
+                if any(isinstance(v, bool) for v in val):
+                    raise TypeError("bool")
+                return tuple(float(v) for v in val)  # type: ignore[return-value]
+            except (TypeError, ValueError) as exc:
+                raise CdaeError(f"{label}: expected numeric Box3F elements") from exc
         if isinstance(val, (bytes, memoryview)):
             if len(val) != 24:
                 raise CdaeError(f"{label}: expected 24 bytes for Box3F, got {len(val)}")
@@ -292,11 +308,17 @@ class _BodyStream:
         count = self.read_int(f"{label}.size")
         elem_size = self.read_int(f"{label}.elemSize")
         raw = self.mp.read(zero_copy_bin=True)
-        if not isinstance(raw, (bytes, memoryview)):
-            raise CdaeError(f"{label}.data: expected bin, got {type(raw).__name__}")
-
         if count < 0:
             raise CdaeError(f"{label}: negative element count {count}")
+
+        # Blenux io_beamng_dae writes empty vectors as msgpack nil and/or elemSize=4 (#13)
+        if count == 0 and (raw is None or (isinstance(raw, (bytes, memoryview)) and len(raw) == 0)):
+            if raw is None or elem_size != expected_elem_size:
+                self.blenux_empty_vec = True
+            return np.empty((0, *shape_tail), dtype=np.dtype(dtype))
+
+        if not isinstance(raw, (bytes, memoryview)):
+            raise CdaeError(f"{label}.data: expected bin, got {type(raw).__name__}")
         if elem_size != expected_elem_size:
             raise CdaeError(
                 f"{label}: elemSize mismatch (expected {expected_elem_size} bytes, got {elem_size})"
@@ -309,9 +331,6 @@ class _BodyStream:
             )
 
         np_dtype = np.dtype(dtype)
-        if count == 0:
-            return np.empty((0, *shape_tail), dtype=np_dtype)
-
         arr = np.frombuffer(raw, dtype=np_dtype).copy()
         if shape_tail:
             arr = arr.reshape((count, *shape_tail))
@@ -640,26 +659,85 @@ def _parse_body(
         ):
             s.skip_integerset(f"seq[{seq_i}].{iset_name}")
 
-    # 3.6 Optional Material List
+    # 3.6 Optional Material List (standard Torque3D or Blenux io_beamng_dae PBR extension #13)
+    infos: list[str] = []
+    if s.blenux_empty_vec:
+        infos.append("non-standard empty vector encoding (Blenux io_beamng_dae)")
+
     materials: list[CdaeMaterial] = []
     if not s.mp.eof:
         mat_count = s.read_uint("materialList.size")
-        if mat_count * 7 > s.mp.remaining:
-            raise CdaeError(
-                f"materialList.size ({mat_count}) exceeds remaining stream bytes ({s.mp.remaining})"
-            )
-        for mat_i in range(mat_count):
-            materials.append(
-                CdaeMaterial(
-                    name=s.read_str(f"material[{mat_i}].name"),
-                    flags=s.read_uint(f"material[{mat_i}].flags"),
-                    reflect_map=s.read_uint(f"material[{mat_i}].reflectMap"),
-                    bump_map=s.read_uint(f"material[{mat_i}].bumpMap"),
-                    detail_map=s.read_uint(f"material[{mat_i}].detailMap"),
-                    detail_scale=s.read_float(f"material[{mat_i}].detailScale"),
-                    reflection_amount=s.read_float(f"material[{mat_i}].reflectionAmount"),
-                )
-            )
+        if mat_count > 0:
+            # Blenux io_beamng_dae writes a bool PBR flag right after materialList.size
+            first_val = s.mp.read(zero_copy_bin=False)
+            if isinstance(first_val, bool):
+                is_blenux_pbr = first_val
+                infos.append("non-standard material list PBR layout (Blenux io_beamng_dae)")
+                if mat_count * 7 > s.mp.remaining:
+                    raise CdaeError(
+                        f"materialList.size ({mat_count}) exceeds remaining stream bytes ({s.mp.remaining})"
+                    )
+                for mat_i in range(mat_count):
+                    mname = s.read_str(f"material[{mat_i}].name")
+                    mflags = s.read_uint(f"material[{mat_i}].flags")
+                    mrefl = s.read_uint(f"material[{mat_i}].reflectMap")
+                    mbump = s.read_uint(f"material[{mat_i}].bumpMap")
+                    mdet = s.read_uint(f"material[{mat_i}].detailMap")
+                    mdscale = s.read_float(f"material[{mat_i}].detailScale")
+                    mramt = s.read_float(f"material[{mat_i}].reflectionAmount")
+                    bc: tuple[float, float, float, float] | None = None
+                    rgh: float | None = None
+                    met: float | None = None
+                    if is_blenux_pbr and not s.mp.eof:
+                        bc_raw = s.mp.read(zero_copy_bin=False)
+                        if isinstance(bc_raw, list) and len(bc_raw) >= 4:
+                            try:
+                                bc = (float(bc_raw[0]), float(bc_raw[1]), float(bc_raw[2]), float(bc_raw[3]))
+                            except (TypeError, ValueError):
+                                bc = None
+                        elif isinstance(bc_raw, (int, float)) and not isinstance(bc_raw, bool):
+                            bc = (
+                                float(bc_raw),
+                                s.read_float(f"material[{mat_i}].baseColor[1]"),
+                                s.read_float(f"material[{mat_i}].baseColor[2]"),
+                                s.read_float(f"material[{mat_i}].baseColor[3]"),
+                            )
+                        rgh = s.read_float(f"material[{mat_i}].roughness")
+                        met = s.read_float(f"material[{mat_i}].metallic")
+                    materials.append(
+                        CdaeMaterial(
+                            name=mname,
+                            flags=mflags,
+                            reflect_map=mrefl,
+                            bump_map=mbump,
+                            detail_map=mdet,
+                            detail_scale=mdscale,
+                            reflection_amount=mramt,
+                            pbr_base_color=bc,
+                            pbr_roughness=rgh,
+                            pbr_metallic=met,
+                        )
+                    )
+            else:
+                if not isinstance(first_val, str):
+                    raise CdaeError(f"material[0].name: expected str, got {type(first_val).__name__}")
+                if (mat_count - 1) * 7 + 6 > s.mp.remaining:
+                    raise CdaeError(
+                        f"materialList.size ({mat_count}) exceeds remaining stream bytes ({s.mp.remaining})"
+                    )
+                for mat_i in range(mat_count):
+                    mname = first_val if mat_i == 0 else s.read_str(f"material[{mat_i}].name")
+                    materials.append(
+                        CdaeMaterial(
+                            name=mname,
+                            flags=s.read_uint(f"material[{mat_i}].flags"),
+                            reflect_map=s.read_uint(f"material[{mat_i}].reflectMap"),
+                            bump_map=s.read_uint(f"material[{mat_i}].bumpMap"),
+                            detail_map=s.read_uint(f"material[{mat_i}].detailMap"),
+                            detail_scale=s.read_float(f"material[{mat_i}].detailScale"),
+                            reflection_amount=s.read_float(f"material[{mat_i}].reflectionAmount"),
+                        )
+                    )
 
     return CdaeShape(
         shape_version=shape_version,
@@ -695,4 +773,5 @@ def _parse_body(
         num_sequences=tot_sequences,
         materials=materials,
         warnings=warnings,
+        infos=infos,
     )

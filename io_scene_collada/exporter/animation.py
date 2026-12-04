@@ -22,6 +22,7 @@ from ..collada_utils import (
     get_assigned_fcurves,
     get_camera_id,
     get_light_id,
+    is_export_root,
     matrix_to_dae_flat,
 )
 from ..xml_writer import encode_xml, fmt_f32, fmt_float, fmt_int
@@ -212,11 +213,11 @@ class AnimationMixin:
                         for pchan in ob.pose.bones:
                             bone = pchan.bone
                             if pchan.parent:
-                                bmat = pchan.parent.matrix.inverted() @ pchan.matrix
+                                bmat = pchan.parent.matrix.inverted_safe() @ pchan.matrix
                             else:
                                 bmat = pchan.matrix.copy()
                             if s.open_sim:
-                                temp = bone.matrix_local.to_3x3().to_4x4().inverted()
+                                temp = bone.matrix_local.to_3x3().to_4x4().inverted_safe()
                                 bmat = bmat @ temp
                                 if bone.parent:
                                     ptemp = bone.parent.matrix_local.to_3x3().to_4x4()
@@ -275,11 +276,11 @@ class AnimationMixin:
                             for pchan in ob.pose.bones:
                                 bone = pchan.bone
                                 if pchan.parent:
-                                    bmat = pchan.parent.matrix.inverted() @ pchan.matrix
+                                    bmat = pchan.parent.matrix.inverted_safe() @ pchan.matrix
                                 else:
                                     bmat = pchan.matrix.copy()
                                 if s.open_sim:
-                                    temp = bone.matrix_local.to_3x3().to_4x4().inverted()
+                                    temp = bone.matrix_local.to_3x3().to_4x4().inverted_safe()
                                     bmat = bmat @ temp
                                     if bone.parent:
                                         ptemp = bone.parent.matrix_local.to_3x3().to_4x4()
@@ -349,26 +350,38 @@ class AnimationMixin:
         name_xml = encode_xml(ob.name)
         action_name = action.name if action else f"{name_xml}-action"
         anim_id = get_action_id(self.id_map, action_name, name_xml, "transform", "")
-        target = f"{self.id_map.translate_id(name_xml)}/transform"
-        self._write_matrix_animation_xml(anim_id, name_xml, target, samples)
+        target = f"{self.id_map.translate_id(ob.name)}/transform"
+        self._write_matrix_animation_xml(
+            anim_id,
+            name_xml,
+            target,
+            samples,
+            apply_add_global=is_export_root(ob, self.export_set_ptrs),
+        )
 
     def _export_bone_matrix_animations_recursive(
         self, ob: Object, bone: Bone, bmap: dict[str, dict[int, Matrix]]
     ) -> None:
-        samples = bmap.get(bone.name, {})
-        if samples and (self.settings.keep_flat_curves or self._is_matrix_samples_animated(samples)):
-            action = ob.animation_data.action if ob.animation_data else None
-            action_name = action.name if action else f"{ob.name}-action"
-            name_xml = encode_xml(ob.name)
-            anim_id = get_action_id(self.id_map, action_name, name_xml, bone.name, "pose_matrix")
-            target = f"{self.id_map.translate_id(f'{ob.name}_{bone.name}')}/transform"
-            self._write_matrix_animation_xml(anim_id, name_xml, target, samples)
+        if self._can_export_bone(bone):
+            samples = bmap.get(bone.name, {})
+            if samples and (self.settings.keep_flat_curves or self._is_matrix_samples_animated(samples)):
+                action = ob.animation_data.action if ob.animation_data else None
+                action_name = action.name if action else f"{ob.name}-action"
+                name_xml = encode_xml(ob.name)
+                anim_id = get_action_id(self.id_map, action_name, name_xml, bone.name, "pose_matrix")
+                target = f"{self.id_map.translate_id(f'{ob.name}_{bone.name}')}/transform"
+                self._write_matrix_animation_xml(anim_id, name_xml, target, samples, apply_add_global=False)
 
         for child in bone.children:
             self._export_bone_matrix_animations_recursive(ob, child, bmap)
 
     def _write_matrix_animation_xml(
-        self, anim_id: str, name_xml: str, target: str, samples: dict[int, Matrix]
+        self,
+        anim_id: str,
+        name_xml: str,
+        target: str,
+        samples: dict[int, Matrix],
+        apply_add_global: bool = True,
     ) -> None:
         frames = sorted(samples.keys())
         self.sw.open_element("animation", [("id", anim_id), ("name", name_xml)])
@@ -391,7 +404,7 @@ class AnimationMixin:
             m = samples[f]
             if apply_glob:
                 m = bc_apply_global_transform_mat(m, gt)
-            else:
+            elif apply_add_global:
                 m = bc_add_global_transform_mat(m, gt)
             flat = matrix_to_dae_flat(m, self.settings.limit_precision)
             for v in flat:
@@ -488,7 +501,7 @@ class AnimationMixin:
                     tm_name = _CHANNEL_BLENDER_TO_COLLADA.get(channel_type, channel_type)
                     is_rot = channel_type == "rotation_euler"
                     sid = f"{tm_name}{axis}.ANGLE" if is_rot else f"{tm_name}.{axis}"
-                    target = f"{self.id_map.translate_id(name_xml)}/{sid}"
+                    target = f"{self.id_map.translate_id(ob.name)}/{sid}"
                     self._write_curve_animation_xml(
                         anim_id, name_xml, target, axis, c_frames, c_vals, is_rot, fcu if keep_smooth else None
                     )
@@ -500,30 +513,34 @@ class AnimationMixin:
                 for fcu in get_assigned_fcurves(ob.animation_data)
             }
             for bone in ob.data.bones:
+                if not self._can_export_bone(bone):
+                    continue
                 bsamps = bone_samples.get(bone.name)
                 if not bsamps:
                     continue
                 bframes = sorted(bsamps.keys())
                 bone_prefix = f'pose.bones["{bone.name}"].'
-                curve_name = encode_xml(f"{ob.name}_{bone.name}")
+                raw_bone_node = f"{ob.name}_{bone.name}"
+                curve_name = encode_xml(raw_bone_node)
                 for channel_type in ("location", "rotation_euler", "scale"):
                     axes = _AXIS_FROM_TYPE[channel_type]
                     for idx, axis in enumerate(axes):
                         fcu = fcurve_lookup.get((bone_prefix + channel_type, idx))
                         if self.settings.export_animation_type == "keys" and fcu is not None:
-                            c_frames = [kp.co.x for kp in fcu.keyframe_points]
-                            c_vals = [kp.co.y for kp in fcu.keyframe_points]
+                            key_frames = [round(kp.co.x) for kp in fcu.keyframe_points if round(kp.co.x) in bsamps]
+                            use_frames = key_frames if key_frames else bframes
                         else:
-                            c_frames = [float(f) for f in bframes]
-                            c_vals = []
-                            for f in bframes:
-                                loc, rot, _, scale = bc_decompose(bsamps[f])
-                                if channel_type == "location":
-                                    c_vals.append(loc[idx])
-                                elif channel_type == "rotation_euler":
-                                    c_vals.append(rot[idx])
-                                else:
-                                    c_vals.append(scale[idx])
+                            use_frames = bframes
+                        c_frames = [float(f) for f in use_frames]
+                        c_vals = []
+                        for f in use_frames:
+                            loc, rot, _, scale = bc_decompose(bsamps[f])
+                            if channel_type == "location":
+                                c_vals.append(loc[idx])
+                            elif channel_type == "rotation_euler":
+                                c_vals.append(rot[idx])
+                            else:
+                                c_vals.append(scale[idx])
                         if not c_vals:
                             continue
                         is_anim = len(c_vals) >= 2 and any(abs(v - c_vals[0]) > 1e-5 for v in c_vals[1:])
@@ -534,7 +551,7 @@ class AnimationMixin:
                         tm_name = _CHANNEL_BLENDER_TO_COLLADA.get(channel_type, channel_type)
                         is_rot = channel_type == "rotation_euler"
                         sid = f"{tm_name}{axis}.ANGLE" if is_rot else f"{tm_name}.{axis}"
-                        target = f"{self.id_map.translate_id(curve_name)}/{sid}"
+                        target = f"{self.id_map.translate_id(raw_bone_node)}/{sid}"
                         self._write_curve_animation_xml(
                             anim_id,
                             curve_name,
