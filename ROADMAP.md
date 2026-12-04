@@ -98,27 +98,27 @@ In this order. The module each fix lands in is in brackets.
 - [x] #6 Allow-failure CI job against Blender daily builds.
 
 ## Alongside 1.6, when there's a gap
-- [ ] #15 Add-on settings page (Preferences → Add-ons): BeamNG path, default export options, cache, warnings. The paid Parts Configurator reads the BeamNG path from here, so this lands before the Configurator ships.
-- [ ] #20 **BeamNG Check v1**: pre-export linter (missing materials, names, unapplied transforms, origins at 0,0,0, n-gons, thin or non-manifold colliders, LOD suffixes, multi-material deformGroup meshes, degenerate faces, vertex color layers that won't export). Add the two #26 checks: exact duplicate faces and many double-sided faces on one material.
-- [ ] #13 `.cdae` import: read Blenux-written files, with warnings.
-- [ ] #49 Keep UV map names, shape key slider ranges, relative keys, roughness and `use_deform` through a `.dae` round trip (Blender `<extra>` profile).
-- [ ] #21 Troubleshooting docs: "spiky" meshes, VY node errors, parts at the origin.
+- [x] #15 Add-on settings page (Preferences → Add-ons): BeamNG path, default export options, cache, warnings. The paid Parts Configurator reads the BeamNG path from here, so this lands before the Configurator ships.
+- [x] #20 **BeamNG Check v1**: pre-export linter (missing materials, names, unapplied transforms, origins at 0,0,0, n-gons, thin or non-manifold colliders, LOD suffixes, multi-material deformGroup meshes, degenerate faces, vertex color layers that won't export). Add the two #26 checks: exact duplicate faces and many double-sided faces on one material.
+- [x] #13 `.cdae` import: read Blenux-written files, with warnings.
+- [x] #49 Keep UV map names, shape key slider ranges, relative keys, roughness and `use_deform` through a `.dae` round trip (Blender `<extra>` profile).
+- [x] #21 Troubleshooting docs: "spiky" meshes, VY node errors, parts at the origin.
 
 ## Distribution (after 1.5.7, when the add-on has no known regressions)
 - [ ] #23 List the pure-Python build on **extensions.blender.org**. Blenux's C++ build was rejected there.
-- [ ] #24 Benchmark page: import/export time and file size against Blenux's published numbers, using the 1.5.7 profiling results.
+- [x] #24 Benchmark page: import/export time and file size against Blenux's published numbers, using the 1.6.0 pure-Python profiling results.
 
 ---
 
 ## 1.6 — JBeam core + part collections
-- JBeam parser: tolerant JSON, `slots` and `slots2`, part database across the vehicle and `common`.
-- Resolve the slot tree from the `.pc`: chosen parts, slot defaults, empty slots.
-- `$variables` from the `.pc` and `$=` expressions.
-- `nodeOffset` / `nodeMove` passed down the slot hierarchy.
-- **One collection per part**, nested by slot. Each collection holds that part's flexbodies and props.
-- Custom properties on each part collection: slot path, part name, source jbeam, and the source `.pc`. Never rely on collection names, which have a 63-character limit and get `.001` suffixes.
-- **Public API for add-ons**: stable operators (import config, import or remove a single part) + collection custom properties + `API_VERSION`.
-- JBeam node debug overlay, GPU-drawn and toggleable, to check how meshes line up with the nodes.
+- [x] JBeam parser: tolerant JSON, `slots` and `slots2`, part database across the vehicle and `common`.
+- [x] Resolve the slot tree from the `.pc`: chosen parts, slot defaults, empty slots.
+- [x] `$variables` from the `.pc`, slot `variables` (#57), and `$=` expressions.
+- [x] `nodeOffset` / `nodeMove` passed down the slot hierarchy.
+- [x] **One collection per part**, nested by slot. Each collection holds that part's flexbodies and props.
+- [x] Custom properties on each part collection: slot path, part name, source jbeam, and the source `.pc`. Never rely on collection names, which have a 63-character limit and get `.001` suffixes.
+- [x] **Public API for add-ons**: stable operators (`wm.collada_import`, `wm.collada_beamng_import_part`, `wm.collada_beamng_remove_part`) + collection custom properties + `API_VERSION`.
+- [ ] JBeam node debug overlay, GPU-drawn and toggleable, to check how meshes line up with the nodes.
 
 ## 1.7 — Flexbody placement
 - `pos` / `rot` / `scale`. Rotation is intrinsic Euler **Z → X → Y**.

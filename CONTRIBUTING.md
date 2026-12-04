@@ -33,7 +33,7 @@ Contributions, bug reports, and real-world `.dae` / `.cdae` test cases are welco
    ```
 3. Install into your Blender 5.x environment (restart Blender after installing a new `.zip` over an existing version so Python reloads all submodules):
    ```bash
-   blender --command extension install-file -r user_default -e dist/collada_io-1.5.8.zip
+   blender --command extension install-file -r user_default -e dist/collada_io-1.6.0.zip
    ```
 4. Run parity and regression tests (parity suites require portable Blender 4.5.1 and 5.x in `.tools/`):
    ```bash
