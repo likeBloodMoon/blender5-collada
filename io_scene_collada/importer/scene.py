@@ -121,6 +121,20 @@ class SceneMixin:
                         gid = _uri_to_local_id(morph.attrib.get("source"))
                         if gid:
                             kept_geoms.add(gid)
+                        targets_el = _find_child(morph, "targets")
+                        if targets_el is not None:
+                            msrc_by_id = {
+                                s.attrib.get("id", ""): s
+                                for s in _find_children(morph, "source")
+                                if s.attrib.get("id")
+                            }
+                            for inp in _find_children(targets_el, "input"):
+                                if inp.attrib.get("semantic") == "MORPH_TARGET":
+                                    src = msrc_by_id.get(_uri_to_local_id(inp.attrib.get("source")))
+                                    if src is not None:
+                                        idref = _find_child(src, "IDREF_array") or _find_child(src, "Name_array")
+                                        if idref is not None and idref.text:
+                                            kept_geoms.update(idref.text.split())
 
         # Resolve image IDs referenced by kept materials -> effects
         kept_effs: set[str] = set()
@@ -176,20 +190,11 @@ class SceneMixin:
         unit = _find_child(asset, "unit")
         if unit is not None:
             self.unit_name = unit.attrib.get("name", "meter").lower()
-            try:
-                self.unit_meter = float(unit.attrib.get("meter", "1.0"))
-            except ValueError:
-                self.unit_meter = 1.0
+            val = _safe_float(unit.attrib.get("meter"), 1.0)
+            self.unit_meter = val if val > 0.0 else 1.0
         up = _find_child(asset, "up_axis")
         if up is not None and up.text:
             self.up_axis = up.text.strip().upper()
-        contrib = _find_child(asset, "contributor")
-        if contrib is not None:
-            tool = _find_child(contrib, "authoring_tool")
-            if tool is not None and tool.text and tool.text.startswith("Blender "):
-                parts = tool.text[len("Blender "):].split(" ", 1)
-                if parts:
-                    self.import_from_version = parts[0]
 
     def _get_up_axis_matrix(self) -> Matrix:
         if self.up_axis == "X_UP":
@@ -374,7 +379,7 @@ class SceneMixin:
             if tag == "matrix":
                 vals = _parse_floats(ch.text)
                 if len(vals) == 16:
-                    return dae_flat_to_matrix(vals)
+                    mat = mat @ dae_flat_to_matrix(vals)
             elif tag == "translate":
                 vals = _parse_floats(ch.text)
                 if len(vals) >= 3:
@@ -389,19 +394,41 @@ class SceneMixin:
                 vals = _parse_floats(ch.text)
                 if len(vals) >= 3:
                     mat = mat @ Matrix.Diagonal((vals[0], vals[1], vals[2], 1.0))
+            elif tag == "lookat":
+                vals = _parse_floats(ch.text)
+                if len(vals) >= 9:
+                    eye = Vector((vals[0], vals[1], vals[2]))
+                    interest = Vector((vals[3], vals[4], vals[5]))
+                    up = Vector((vals[6], vals[7], vals[8]))
+                    z_axis = eye - interest
+                    if z_axis.length > 0.0 and up.length > 0.0:
+                        z_axis.normalize()
+                        x_axis = up.cross(z_axis)
+                        if x_axis.length > 0.0:
+                            x_axis.normalize()
+                            y_axis = z_axis.cross(x_axis)
+                            mat = mat @ Matrix((
+                                (x_axis.x, y_axis.x, z_axis.x, eye.x),
+                                (x_axis.y, y_axis.y, z_axis.y, eye.y),
+                                (x_axis.z, y_axis.z, z_axis.z, eye.z),
+                                (0.0, 0.0, 0.0, 1.0),
+                            ))
         return mat
 
     def _node_is_decomposed(self, node: ET.Element) -> bool:
         for ch in node:
-            if _strip_ns(ch.tag) == "matrix":
+            if _strip_ns(ch.tag) in ("matrix", "lookat"):
                 return False
         return True
 
     def _add_object_to_scene(self, name: str, data) -> Object:
         ob = bpy.data.objects.new(name=name, object_data=data)
         self.target_collection.objects.link(ob)
-        ob.select_set(True)
-        self.view_layer.objects.active = ob
+        try:
+            ob.select_set(True)
+            self.view_layer.objects.active = ob
+        except RuntimeError:
+            pass
         return ob
 
     def _process_node(
@@ -410,123 +437,139 @@ class SceneMixin:
         parent_node: ET.Element | None,
         parent_ob: Object | None,
         parent_bone: str | None = None,
+        visiting: set[int] | None = None,
     ) -> None:
         if self._kept_nodes is not None and id(node) not in self._kept_nodes:
             return
+        if visiting is None:
+            visiting = set()
+        node_key = id(node)
         node_id = node.attrib.get("id", "")
         node_name = node.attrib.get("name") or node_id or "Node"
-        node_type = node.attrib.get("type", "NODE").upper()
-        if node_id:
-            self.node_elem_by_id[node_id] = node
-
-        child_nodes = _find_children(node, "node")
-
-        if node_type == "JOINT":
-            if parent_node is None:
-                arm_data = bpy.data.armatures.new(name="Armature")
-                parent_ob = self._add_object_to_scene("Armature", arm_data)
-                self.root_objects.append(parent_ob)
-            if parent_node is None or parent_node.attrib.get("type", "NODE").upper() != "JOINT":
-                if parent_ob is not None and parent_ob.type == "ARMATURE":
-                    self.root_joint_nodes.append((node, parent_ob))
+        if node_key in visiting:
+            self.warnings.append(f"Skipped cyclic <instance_node> reference to '{node_name}'")
             return
-
-        # When node_filter is active, only instantiate geometries on directly matched nodes
-        # (ancestor nodes that were kept only for hierarchy become Empties carrying transforms).
-        nf = self.settings.node_filter
-        direct_node_match = (
-            nf is None
-            or (node_name in nf)
-            or (bool(node_id) and node_id in nf)
-        )
-        inst_geoms = _find_children(node, "instance_geometry")
-        if nf is not None and not direct_node_match:
-            inst_geoms = [ig for ig in inst_geoms if ig.attrib.get("name", "") in nf]
-        inst_ctrls = _find_children(node, "instance_controller") if direct_node_match else []
-        inst_cams = _find_children(node, "instance_camera") if nf is None else []
-        inst_lights = _find_children(node, "instance_light") if nf is None else []
-        inst_nodes = _find_children(node, "instance_node")
-
-        created: list[Object] = []
-
-        for ig in inst_geoms:
-            gid = _uri_to_local_id(ig.attrib.get("url"))
-            me = self.meshes_by_id.get(gid)
-            if me is not None:
-                ob = self._add_object_to_scene(node_name, me)
-                self._apply_material_bindings(ig, ob, gid)
-                self.object_by_geom_id[gid] = ob
-                self.imported_mesh_objects.append(ob)
-                self.imported_objects_by_node_name.setdefault(node_name, []).append(ob)
-                created.append(ob)
-
-        for ic in inst_ctrls:
-            cid = _uri_to_local_id(ic.attrib.get("url"))
-            gid = ""
-            skin_obj = self.skins_by_id.get(cid)
-            if skin_obj is not None:
-                gid = skin_obj.geometry_id
-                skel_ids = [
-                    _uri_to_local_id(sk.text.strip())
-                    for sk in _find_children(ic, "skeleton")
-                    if sk.text and sk.text.strip()
-                ]
-                if skel_ids:
-                    skin_obj.skeleton_ids = skel_ids
-            elif cid in self.morphs_by_id:
-                gid = self.morphs_by_id[cid].geometry_id
-            me = self.meshes_by_id.get(gid)
-            if me is not None:
-                ob = self._add_object_to_scene(node_name, me)
-                self._apply_material_bindings(ic, ob, gid)
-                if skin_obj is not None:
-                    skin_obj.ob_mesh = ob
-                self.object_by_geom_id[gid] = ob
-                self.imported_mesh_objects.append(ob)
-                self.imported_objects_by_node_name.setdefault(node_name, []).append(ob)
-                created.append(ob)
-
-        for icam in inst_cams:
-            cam_id = _uri_to_local_id(icam.attrib.get("url"))
-            cam = self.cameras_by_id.get(cam_id)
-            if cam is not None:
-                created.append(self._add_object_to_scene(node_name, cam))
-
-        for ila in inst_lights:
-            la_id = _uri_to_local_id(ila.attrib.get("url"))
-            la = self.lights_by_id.get(la_id)
-            if la is not None:
-                created.append(self._add_object_to_scene(node_name, la))
-
-        for ino in inst_nodes:
-            target_id = _uri_to_local_id(ino.attrib.get("url"))
-            src_node = self.lib_nodes_by_id.get(target_id)
-            if src_node is not None:
-                self._process_node(src_node, parent_node, parent_ob)
-
-        if not created and not inst_nodes:
-            is_arm = any(c.attrib.get("type", "NODE").upper() == "JOINT" for c in child_nodes)
-            if is_arm:
-                arm_data = bpy.data.armatures.new(name=node_name)
-                ob = self._add_object_to_scene(node_name, arm_data)
-                self._apply_armature_collections(node, arm_data)
-            else:
-                ob = self._add_object_to_scene(node_name, None)
-            created.append(ob)
-
-        mat = self._read_node_matrix(node)
-        for ob in created:
-            if parent_ob is not None:
-                ob.parent = parent_ob
-                if parent_bone and parent_ob.type == "ARMATURE" and parent_bone in parent_ob.data.bones:
-                    ob.parent_type = "BONE"
-                    ob.parent_bone = parent_bone
-            else:
-                self.root_objects.append(ob)
-            ob.matrix_basis = mat
+        visiting.add(node_key)
+        try:
+            node_type = node.attrib.get("type", "NODE").upper()
             if node_id:
-                self.object_by_node_id[node_id] = ob
+                self.node_elem_by_id[node_id] = node
 
-        primary_ob = created[0] if created else parent_ob
-        for ch in child_nodes:
-            self._process_node(ch, node, primary_ob)
+            child_nodes = _find_children(node, "node")
+
+            if node_type == "JOINT":
+                if parent_node is None or parent_node.attrib.get("type", "NODE").upper() != "JOINT":
+                    if parent_ob is None or parent_ob.type != "ARMATURE":
+                        arm_data = bpy.data.armatures.new(name="Armature")
+                        arm_ob = self._add_object_to_scene("Armature", arm_data)
+                        if parent_ob is not None:
+                            arm_ob.parent = parent_ob
+                        else:
+                            self.root_objects.append(arm_ob)
+                        parent_ob = arm_ob
+                    self.root_joint_nodes.append((node, parent_ob))
+                return
+
+            # When node_filter is active, only instantiate geometries on directly matched nodes
+            # (ancestor nodes that were kept only for hierarchy become Empties carrying transforms).
+            nf = self.settings.node_filter
+            direct_node_match = (
+                nf is None
+                or (node_name in nf)
+                or (bool(node_id) and node_id in nf)
+            )
+            inst_geoms = _find_children(node, "instance_geometry")
+            if nf is not None and not direct_node_match:
+                inst_geoms = [ig for ig in inst_geoms if ig.attrib.get("name", "") in nf]
+            inst_ctrls = _find_children(node, "instance_controller") if direct_node_match else []
+            inst_cams = _find_children(node, "instance_camera") if nf is None else []
+            inst_lights = _find_children(node, "instance_light") if nf is None else []
+            inst_nodes = _find_children(node, "instance_node")
+
+            created: list[Object] = []
+
+            for ig in inst_geoms:
+                gid = _uri_to_local_id(ig.attrib.get("url"))
+                me = self.meshes_by_id.get(gid)
+                if me is not None:
+                    ob = self._add_object_to_scene(node_name, me)
+                    self._apply_material_bindings(ig, ob, gid)
+                    self._apply_extra_vertex_groups(ob, gid)
+                    self.object_by_geom_id[gid] = ob
+                    self.imported_mesh_objects.append(ob)
+                    self.imported_objects_by_node_name.setdefault(node_name, []).append(ob)
+                    created.append(ob)
+
+            for ic in inst_ctrls:
+                cid = _uri_to_local_id(ic.attrib.get("url"))
+                gid = ""
+                skin_obj = self.skins_by_id.get(cid)
+                if skin_obj is not None:
+                    gid = skin_obj.geometry_id
+                    skel_ids = [
+                        _uri_to_local_id(sk.text.strip())
+                        for sk in _find_children(ic, "skeleton")
+                        if sk.text and sk.text.strip()
+                    ]
+                    if skel_ids:
+                        skin_obj.skeleton_ids = skel_ids
+                elif cid in self.morphs_by_id:
+                    gid = self.morphs_by_id[cid].geometry_id
+                me = self.meshes_by_id.get(gid)
+                if me is not None:
+                    ob = self._add_object_to_scene(node_name, me)
+                    self._apply_material_bindings(ic, ob, gid)
+                    self._apply_extra_vertex_groups(ob, gid)
+                    if skin_obj is not None:
+                        skin_obj.ob_mesh = ob
+                    self.object_by_geom_id[gid] = ob
+                    self.imported_mesh_objects.append(ob)
+                    self.imported_objects_by_node_name.setdefault(node_name, []).append(ob)
+                    created.append(ob)
+
+            for icam in inst_cams:
+                cam_id = _uri_to_local_id(icam.attrib.get("url"))
+                cam = self.cameras_by_id.get(cam_id)
+                if cam is not None:
+                    created.append(self._add_object_to_scene(node_name, cam))
+
+            for ila in inst_lights:
+                la_id = _uri_to_local_id(ila.attrib.get("url"))
+                la = self.lights_by_id.get(la_id)
+                if la is not None:
+                    created.append(self._add_object_to_scene(node_name, la))
+
+            if not created:
+                is_arm = any(c.attrib.get("type", "NODE").upper() == "JOINT" for c in child_nodes)
+                if is_arm:
+                    arm_data = bpy.data.armatures.new(name=node_name)
+                    ob = self._add_object_to_scene(node_name, arm_data)
+                    self._apply_armature_collections(node, arm_data)
+                else:
+                    ob = self._add_object_to_scene(node_name, None)
+                created.append(ob)
+
+            mat = self._read_node_matrix(node)
+            for ob in created:
+                if parent_ob is not None:
+                    ob.parent = parent_ob
+                    if parent_bone and parent_ob.type == "ARMATURE" and parent_bone in parent_ob.data.bones:
+                        ob.parent_type = "BONE"
+                        ob.parent_bone = parent_bone
+                else:
+                    self.root_objects.append(ob)
+                ob.matrix_basis = mat
+                if node_id:
+                    self.object_by_node_id[node_id] = ob
+
+            primary_ob = created[0] if created else parent_ob
+            for ino in inst_nodes:
+                target_id = _uri_to_local_id(ino.attrib.get("url"))
+                src_node = self.lib_nodes_by_id.get(target_id)
+                if src_node is not None:
+                    self._process_node(src_node, node, primary_ob, visiting=visiting)
+
+            for ch in child_nodes:
+                self._process_node(ch, node, primary_ob, visiting=visiting)
+        finally:
+            visiting.discard(node_key)

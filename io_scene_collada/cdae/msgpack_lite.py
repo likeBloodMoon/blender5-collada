@@ -243,9 +243,6 @@ class MsgPackWriter:
     def write_float32(self, val: float) -> None:
         self._chunks.append(b"\xca" + _F32.pack(float(val)))
 
-    def write_float64(self, val: float) -> None:
-        self._chunks.append(b"\xcb" + _F64.pack(float(val)))
-
     def write_str(self, val: str) -> None:
         raw = val.encode("utf-8")
         n = len(raw)

@@ -401,6 +401,7 @@ class CdaeExporter:
 
     def export_document(self) -> bool:
         flush_edit_mode_objects(self.context.view_layer)
+        mesh_types = ("MESH", "CURVE", "FONT", "SURFACE", "META")
         if self.settings.collection:
             coll = bpy.data.collections.get(self.settings.collection)
             if coll is None:
@@ -409,13 +410,13 @@ class CdaeExporter:
             candidates = list(coll.all_objects)
             if self.settings.use_selection:
                 sel_ptrs = {ob.as_pointer() for ob in self.context.selected_objects}
-                mesh_obs = [ob for ob in candidates if ob.type == "MESH" and ob.as_pointer() in sel_ptrs]
+                mesh_obs = [ob for ob in candidates if ob.type in mesh_types and ob.as_pointer() in sel_ptrs]
             else:
-                mesh_obs = [ob for ob in candidates if ob.type == "MESH"]
+                mesh_obs = [ob for ob in candidates if ob.type in mesh_types]
         elif self.settings.use_selection:
-            mesh_obs = [ob for ob in self.context.selected_objects if ob.type == "MESH"]
+            mesh_obs = [ob for ob in self.context.selected_objects if ob.type in mesh_types]
         else:
-            mesh_obs = [ob for ob in self.scene.objects if ob.type == "MESH"]
+            mesh_obs = [ob for ob in self.scene.objects if ob.type in mesh_types]
 
         if not mesh_obs:
             self.errors.append("No mesh objects to export")

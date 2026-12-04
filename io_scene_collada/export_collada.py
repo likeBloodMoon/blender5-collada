@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,7 @@ from .xml_writer import (
     ColladaStreamWriter,
 )
 from .collada_utils import (
+    MESH_CONVERTIBLE_TYPES,
     GlobalIdMap,
     build_export_set,
     build_global_transform,
@@ -90,6 +92,12 @@ class DocumentExporter(GeometryMixin, MaterialsMixin, RigMixin, AnimationMixin, 
         self.key_image_map: dict[str, bpy.types.Image] = {}
         self.exported_geometries: set[str] = set()
         self.marked_ptrs: set[int] = set()
+        self.warnings: list[str] = []
+        self._exported_skin_ptrs: set[int] = set()
+        self._skinned_bones_by_arm: dict[int, set[str]] = {}
+        self._empty_convertible_ptrs: set[int] = set()
+        self._coll_inst_children: dict[int, list[tuple[Object, Matrix]]] = {}
+        self._coll_inst_protos: list[Object] = []
         self._temp_meshes: list[bpy.types.Mesh] = []
         self._children_by_parent_ptr: dict[int, list[Object]] = {}
         self._extra_ob_materials: dict[int, list[bpy.types.Material]] = {}
@@ -100,48 +108,115 @@ class DocumentExporter(GeometryMixin, MaterialsMixin, RigMixin, AnimationMixin, 
         if not self.settings.apply_modifiers:
             return
         use_render = self.settings.export_mesh_type == "render"
-        gn_eval_to_ob: dict[int, Object] = {}
+        saved_gn_vis: list[tuple[object, bool]] = []
+        gn_hosts: list[Object] = []
         for ob in self.export_set:
             if ob.type != "MESH":
                 continue
-            if any(
-                mod.type == "NODES" and (mod.show_render if use_render else mod.show_viewport)
-                for mod in ob.modifiers
-            ):
-                gn_eval_to_ob[ob.evaluated_get(self.depsgraph).as_pointer()] = ob
-        if not gn_eval_to_ob:
+            has_gn = False
+            for mod in ob.modifiers:
+                if mod.type != "NODES":
+                    continue
+                active = mod.show_render if use_render else mod.show_viewport
+                if active:
+                    has_gn = True
+                if use_render and mod.show_viewport != mod.show_render:
+                    saved_gn_vis.append((mod, mod.show_viewport))
+                    mod.show_viewport = mod.show_render
+            if has_gn:
+                gn_hosts.append(ob)
+        if not gn_hosts:
             return
 
-        seen_by_ob: dict[int, set[int]] = {}
-        for ob in gn_eval_to_ob.values():
-            seen_by_ob[ob.as_pointer()] = {
-                slot.material.as_pointer() for slot in ob.material_slots if slot.material is not None
+        try:
+            if saved_gn_vis:
+                for ob in gn_hosts:
+                    ob.update_tag()
+                self.depsgraph.update()
+
+            gn_eval_to_ob: dict[int, Object] = {
+                ob.evaluated_get(self.depsgraph).as_pointer(): ob for ob in gn_hosts
             }
+            seen_by_ob: dict[int, set[int]] = {
+                ob.as_pointer(): {
+                    slot.material.as_pointer() for slot in ob.material_slots if slot.material is not None
+                }
+                for ob in gn_hosts
+            }
+
+            for inst in self.depsgraph.object_instances:
+                if not inst.is_instance or inst.parent is None:
+                    continue
+                host_ob = gn_eval_to_ob.get(inst.parent.as_pointer())
+                if host_ob is None:
+                    continue
+                inst_ob = inst.object
+                if inst_ob is None or inst_ob.type != "MESH":
+                    continue
+                host_ptr = host_ob.as_pointer()
+                seen = seen_by_ob[host_ptr]
+                cand_mats: list[bpy.types.Material] = []
+                for slot in getattr(inst_ob, "material_slots", ()):
+                    if slot.material is not None:
+                        cand_mats.append(slot.material)
+                if inst_ob.data is not None:
+                    for ma in getattr(inst_ob.data, "materials", ()):
+                        if ma is not None:
+                            cand_mats.append(ma)
+                for ma in cand_mats:
+                    mp = ma.as_pointer()
+                    if mp not in seen:
+                        seen.add(mp)
+                        self._extra_ob_materials.setdefault(host_ptr, []).append(ma)
+        finally:
+            if saved_gn_vis:
+                for mod, orig_vis in saved_gn_vis:
+                    mod.show_viewport = orig_vis
+                for ob in gn_hosts:
+                    ob.update_tag()
+                self.depsgraph.update()
+
+    def _collect_collection_instances(self) -> None:
+        """Collect evaluated mesh/convertible instances for Empty collection instances (#67)."""
+        self._coll_inst_children.clear()
+        self._coll_inst_protos.clear()
+        inst_hosts = [
+            ob
+            for ob in self.export_set
+            if ob.type == "EMPTY" and ob.instance_type == "COLLECTION" and ob.instance_collection is not None
+        ]
+        if not inst_hosts:
+            return
+
+        host_eval_to_ob: dict[int, Object] = {
+            ob.evaluated_get(self.depsgraph).as_pointer(): ob for ob in inst_hosts
+        }
+        host_inv: dict[int, Matrix] = {
+            ob.as_pointer(): ob.matrix_world.inverted_safe() for ob in inst_hosts
+        }
+        seen_proto_ptrs: set[int] = {ob.as_pointer() for ob in self.export_set}
+        mesh_types = ("MESH", *MESH_CONVERTIBLE_TYPES)
 
         for inst in self.depsgraph.object_instances:
             if not inst.is_instance or inst.parent is None:
                 continue
-            host_ob = gn_eval_to_ob.get(inst.parent.as_pointer())
+            host_ob = host_eval_to_ob.get(inst.parent.as_pointer())
             if host_ob is None:
                 continue
             inst_ob = inst.object
-            if inst_ob is None or inst_ob.type != "MESH":
+            if inst_ob is None or inst_ob.type not in mesh_types or not inst_ob.data:
                 continue
+            proto_ob = inst_ob.original
             host_ptr = host_ob.as_pointer()
-            seen = seen_by_ob[host_ptr]
-            cand_mats: list[bpy.types.Material] = []
-            for slot in getattr(inst_ob, "material_slots", ()):
+            rel_mat = host_inv[host_ptr] @ inst.matrix_world.copy()
+            self._coll_inst_children.setdefault(host_ptr, []).append((proto_ob, rel_mat))
+            p_ptr = proto_ob.as_pointer()
+            if p_ptr not in seen_proto_ptrs:
+                seen_proto_ptrs.add(p_ptr)
+                self._coll_inst_protos.append(proto_ob)
+            for slot in getattr(proto_ob, "material_slots", ()):
                 if slot.material is not None:
-                    cand_mats.append(slot.material)
-            if inst_ob.data is not None:
-                for ma in getattr(inst_ob.data, "materials", ()):
-                    if ma is not None:
-                        cand_mats.append(ma)
-            for ma in cand_mats:
-                mp = ma.as_pointer()
-                if mp not in seen:
-                    seen.add(mp)
-                    self._extra_ob_materials.setdefault(host_ptr, []).append(ma)
+                    self._extra_ob_materials.setdefault(host_ptr, []).append(slot.material)
 
     def export_current_scene(self) -> int:
         # Match io_collada.cc option normalization
@@ -168,6 +243,10 @@ class DocumentExporter(GeometryMixin, MaterialsMixin, RigMixin, AnimationMixin, 
             s.collection,
         )
         self.export_set_ptrs = {ob.as_pointer() for ob in self.export_set}
+        self.warnings.clear()
+        self._exported_skin_ptrs.clear()
+        self._skinned_bones_by_arm.clear()
+        self._empty_convertible_ptrs.clear()
         self._temp_meshes.clear()
         self._children_by_parent_ptr.clear()
         for ob in self.view_layer.objects:
@@ -175,88 +254,65 @@ class DocumentExporter(GeometryMixin, MaterialsMixin, RigMixin, AnimationMixin, 
             if par is not None:
                 self._children_by_parent_ptr.setdefault(par.as_pointer(), []).append(ob)
         self._collect_realized_gn_materials()
+        self._collect_collection_instances()
 
+        out_dir = os.path.dirname(os.path.abspath(self.settings.filepath))
+        os.makedirs(out_dir, exist_ok=True)
+        tmp_path: str | None = None
         try:
-            self.sw.start_document()
-            self._export_asset()
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                buffering=1 << 20,
+                dir=out_dir,
+                prefix=".collada_tmp_",
+                suffix=".dae",
+                delete=False,
+            ) as out_fh:
+                tmp_path = out_fh.name
+                self.sw = ColladaStreamWriter(stream=out_fh)
+                self.sw.start_document()
+                self._export_asset()
 
-            if any(ob.type == "CAMERA" and ob.data for ob in self.export_set):
-                self._export_cameras()
+                if any(ob.type == "CAMERA" and ob.data for ob in self.export_set):
+                    self._export_cameras()
 
-            if any(ob.type == "LIGHT" and ob.data for ob in self.export_set):
-                self._export_lights()
+                if any(ob.type == "LIGHT" and ob.data for ob in self.export_set):
+                    self._export_lights()
 
-            self._export_effects()
-            self._export_images()
-            self._export_materials()
+                self._export_effects()
+                self._export_images()
+                self._export_materials()
 
-            if any(ob.type == "MESH" and ob.data for ob in self.export_set):
-                self._export_geometries()
+                geom_types = ("MESH", *MESH_CONVERTIBLE_TYPES)
+                if self._coll_inst_protos or any(ob.type in geom_types and ob.data for ob in self.export_set):
+                    self._export_geometries()
 
-            if any(ob.type == "ARMATURE" and ob.data for ob in self.export_set) or s.include_shapekeys:
-                self._export_controllers()
+                if any(ob.type == "ARMATURE" and ob.data for ob in self.export_set) or s.include_shapekeys:
+                    self._export_controllers()
 
-            orig_frame = self.scene.frame_current
-            orig_subframe = self.scene.frame_subframe
-            try:
-                if s.include_animations:
-                    self._export_animations()
+                orig_frame = self.scene.frame_current
+                orig_subframe = self.scene.frame_subframe
+                try:
+                    if s.include_animations:
+                        self._export_animations()
 
-                self._export_visual_scene()
-                self._export_scene()
-            finally:
-                self.scene.frame_set(orig_frame, subframe=orig_subframe)
+                    self._export_visual_scene()
+                    self._export_scene()
+                finally:
+                    self.scene.frame_set(orig_frame, subframe=orig_subframe)
+
+                self.sw.end_document()
+            os.replace(tmp_path, self.settings.filepath)
+            tmp_path = None
         finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
             if self._temp_meshes:
                 bpy.data.batch_remove(self._temp_meshes)
                 self._temp_meshes.clear()
 
-        self.sw.end_document()
-        os.makedirs(os.path.dirname(os.path.abspath(self.settings.filepath)), exist_ok=True)
-        self.sw.write_to_file(self.settings.filepath)
         return len(self.export_set)
-
-    # ------------------------------------------------------------------
-    # <asset>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_cameras>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_lights>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_effects>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_images>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_materials>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_geometries>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_controllers>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_animations>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_visual_scenes>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <scene>
-    # ------------------------------------------------------------------
 

@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 LIMITED_PRECISION = 6
 DOUBLE_SIDED_ATTR = "double_sided"
+MESH_CONVERTIBLE_TYPES = ("CURVE", "FONT", "SURFACE", "META")
 
 # Exact 256-byte translation tables from collada_internal.cpp
 _TRANSLATE_START_NAME_MAP = bytes([
@@ -270,10 +271,6 @@ def get_assigned_armature(ob: Object) -> Object | None:
     return ob_arm
 
 
-def is_object_visible_in_view_layer(ob: Object, view_layer: ViewLayer) -> bool:
-    return ob.visible_get(view_layer=view_layer)
-
-
 def flush_edit_mode_objects(view_layer: ViewLayer, depsgraph=None) -> bool:
     """Flush unsaved Edit Mode changes back to datablocks before export."""
     updated = False
@@ -357,11 +354,6 @@ def build_export_set(
         export_set.reverse()
 
     return export_set
-
-
-def get_children_in_scene(ob: Object, view_layer: ViewLayer) -> list[Object]:
-    """Match bc_get_children: return children of ob in view_layer order."""
-    return [c for c in view_layer.objects if c.parent == ob]
 
 
 def is_export_root(ob: Object, export_set_ptrs: set[int]) -> bool:
@@ -451,7 +443,7 @@ def get_mesh_copy(
     If readonly is True and neither modifier evaluation nor triangulation is needed, returns
     (ob.data, False) directly without creating a temporary mesh datablock.
     """
-    if apply_modifiers:
+    if apply_modifiers or ob.type != "MESH":
         saved_mod_attrs: list[tuple[object, str, object]] = []
         if eval_mode == "render":
             for mod in ob.modifiers:
@@ -471,8 +463,11 @@ def get_mesh_copy(
         try:
             ob_eval = ob.evaluated_get(depsgraph)
             me = ob_eval.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
-            mesh_copy = me.copy()
-            ob_eval.to_mesh_clear()
+            if me is None:
+                mesh_copy = bpy.data.meshes.new("__collada_empty__")
+            else:
+                mesh_copy = me.copy()
+                ob_eval.to_mesh_clear()
 
             # Realize Geometry Nodes instances into mesh_copy (#45, #64)
             if any(mod.type == "NODES" and mod.show_viewport for mod in ob.modifiers):
@@ -514,71 +509,76 @@ def get_mesh_copy(
 
                 inv_parent = ob_eval.matrix_world.inverted_safe()
                 inst_bm = None
+                tmp_inst_me = None
                 inst_count = 0
-                for inst in depsgraph.object_instances:
-                    if not inst.is_instance or inst.parent != ob_eval:
-                        continue
-                    inst_ob = inst.object
-                    if inst_ob is None or inst_ob.type != "MESH":
-                        continue
-                    inst_me = inst_ob.to_mesh()
-                    try:
-                        if inst_me is None or len(inst_me.vertices) == 0:
+                try:
+                    for inst in depsgraph.object_instances:
+                        if not inst.is_instance or inst.parent != ob_eval:
                             continue
-                        if inst_bm is None:
-                            inst_bm = bmesh.new()
-                            if len(mesh_copy.vertices) > 0:
-                                inst_bm.from_mesh(mesh_copy)
+                        inst_ob = inst.object
+                        if inst_ob is None or inst_ob.type != "MESH":
+                            continue
+                        inst_me = inst_ob.to_mesh()
+                        try:
+                            if inst_me is None or len(inst_me.vertices) == 0:
+                                continue
+                            if inst_bm is None:
+                                inst_bm = bmesh.new()
+                                if len(mesh_copy.vertices) > 0:
+                                    inst_bm.from_mesh(mesh_copy)
+                                tmp_inst_me = bpy.data.meshes.new("__collada_gn_inst_tmp__")
 
-                        inst_mats = list(inst_me.materials)
-                        if hasattr(inst_ob, "material_slots") and len(inst_ob.material_slots) >= len(inst_mats):
-                            inst_mats = [
-                                (
-                                    inst_ob.material_slots[i].material
-                                    if inst_ob.material_slots[i].link == "OBJECT"
-                                    else (
-                                        inst_mats[i]
-                                        if i < len(inst_mats)
-                                        else inst_ob.material_slots[i].material
+                            inst_mats = list(inst_me.materials)
+                            if hasattr(inst_ob, "material_slots") and len(inst_ob.material_slots) >= len(inst_mats):
+                                inst_mats = [
+                                    (
+                                        inst_ob.material_slots[i].material
+                                        if inst_ob.material_slots[i].link == "OBJECT"
+                                        else (
+                                            inst_mats[i]
+                                            if i < len(inst_mats)
+                                            else inst_ob.material_slots[i].material
+                                        )
                                     )
-                                )
-                                for i in range(len(inst_ob.material_slots))
-                            ]
-                        slot_remap = {src_i: _ensure_mat_slot(ma) for src_i, ma in enumerate(inst_mats)}
-                        default_slot = (
-                            slot_remap[0]
-                            if 0 in slot_remap
-                            else (None if len(mesh_copy.materials) == 0 else _ensure_mat_slot(None))
-                        )
+                                    for i in range(len(inst_ob.material_slots))
+                                ]
+                            slot_remap = {src_i: _ensure_mat_slot(ma) for src_i, ma in enumerate(inst_mats)}
+                            default_slot = (
+                                slot_remap[0]
+                                if 0 in slot_remap
+                                else (None if len(mesh_copy.materials) == 0 else _ensure_mat_slot(None))
+                            )
 
-                        rel_mat = inv_parent @ inst.matrix_world
-                        prev_v_count = len(inst_bm.verts)
-                        prev_f_count = len(inst_bm.faces)
-                        inst_bm.from_mesh(inst_me)
-                        inst_bm.verts.ensure_lookup_table()
-                        bmesh.ops.transform(
-                            inst_bm,
-                            matrix=rel_mat,
-                            verts=inst_bm.verts[prev_v_count:],
-                        )
-                        inst_bm.faces.ensure_lookup_table()
-                        new_faces = inst_bm.faces[prev_f_count:]
-                        if rel_mat.determinant() < 0.0:
-                            bmesh.ops.reverse_faces(inst_bm, faces=new_faces)
-                        if slot_remap or default_slot is not None:
-                            for f in new_faces:
-                                dst = slot_remap.get(f.material_index)
-                                if dst is None:
-                                    dst = default_slot if default_slot is not None else 0
-                                f.material_index = dst
-                        inst_count += 1
-                    finally:
-                        inst_ob.to_mesh_clear()
-                if inst_bm is not None and inst_count > 0:
-                    inst_bm.normal_update()
-                    inst_bm.to_mesh(mesh_copy)
-                    inst_bm.free()
-                    mesh_copy.update()
+                            # Transform & remap in a per-instance BMesh to avoid O(M^2 * V) lookup rebuilds
+                            rel_mat = inv_parent @ inst.matrix_world
+                            one_bm = bmesh.new()
+                            try:
+                                one_bm.from_mesh(inst_me)
+                                bmesh.ops.transform(one_bm, matrix=rel_mat, verts=one_bm.verts)
+                                if rel_mat.determinant() < 0.0:
+                                    bmesh.ops.reverse_faces(one_bm, faces=one_bm.faces)
+                                if slot_remap or default_slot is not None:
+                                    for f in one_bm.faces:
+                                        dst = slot_remap.get(f.material_index)
+                                        if dst is None:
+                                            dst = default_slot if default_slot is not None else 0
+                                        f.material_index = dst
+                                one_bm.to_mesh(tmp_inst_me)
+                            finally:
+                                one_bm.free()
+                            inst_bm.from_mesh(tmp_inst_me)
+                            inst_count += 1
+                        finally:
+                            inst_ob.to_mesh_clear()
+                    if inst_bm is not None and inst_count > 0:
+                        inst_bm.normal_update()
+                        inst_bm.to_mesh(mesh_copy)
+                        mesh_copy.update()
+                finally:
+                    if inst_bm is not None:
+                        inst_bm.free()
+                    if tmp_inst_me is not None:
+                        bpy.data.meshes.remove(tmp_inst_me)
         finally:
             if saved_mod_attrs:
                 for mod, attr, orig_val in reversed(saved_mod_attrs):
@@ -747,18 +747,31 @@ def assigned_action_has_keyframes(anim_data: AnimData | None) -> bool:
     return False
 
 
-def report_capped(op, level: str, messages, limit: int = 5, *, fallback: str = "") -> None:
+_DEFAULT_REPORT_LIMIT: int = 5  # 0 means show all
+
+
+def set_default_report_limit(limit: int) -> None:
+    global _DEFAULT_REPORT_LIMIT
+    _DEFAULT_REPORT_LIMIT = max(0, int(limit))
+
+
+def report_capped(op, level: str, messages, limit: int | None = None, *, fallback: str = "") -> None:
     """Report up to ``limit`` messages on a Blender operator, summarizing any overflow."""
+    eff_limit = _DEFAULT_REPORT_LIMIT if limit is None else int(limit)
     msgs = list(messages) if messages else []
     if not msgs:
         if fallback:
             op.report({level}, fallback)
         return
-    for msg in msgs[:limit]:
+    if eff_limit <= 0:
+        for msg in msgs:
+            op.report({level}, msg)
+        return
+    for msg in msgs[:eff_limit]:
         op.report({level}, msg)
-    if len(msgs) > limit:
+    if len(msgs) > eff_limit:
         noun = level.lower()
-        op.report({level}, f"... and {len(msgs) - limit} more {noun}(s)")
+        op.report({level}, f"... and {len(msgs) - eff_limit} more {noun}(s)")
 
 
 def check_target_collection_visibility(view_layer, target_collection) -> str | None:

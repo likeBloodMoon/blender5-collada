@@ -15,6 +15,7 @@ from mathutils import Euler, Matrix, Vector
 
 from ..collada_utils import (
     LIMITED_PRECISION,
+    MESH_CONVERTIBLE_TYPES,
     bc_add_global_transform_mat,
     bc_apply_global_transform_mat,
     bc_decompose,
@@ -27,7 +28,7 @@ from ..collada_utils import (
     matrix_to_dae_flat,
     sanitize_vec3,
 )
-from ..xml_writer import encode_xml, f32, fmt_f32, fmt_float, fmt_int
+from ..xml_writer import encode_xml, f32, fmt_f32, fmt_int, fmt_matrix16
 from .rig import _get_object_local_matrix
 
 if TYPE_CHECKING:
@@ -160,14 +161,15 @@ class SceneMixin:
             self.sw.close_element()  # technique_common
             self.sw.close_element()  # optics
 
-            self.sw.write_extra_technique(
-                "blender",
-                [
-                    ("shiftx", "shiftx", "float", fmt_f32(cam.shift_x)),
-                    ("shifty", "shifty", "float", fmt_f32(cam.shift_y)),
-                    ("dof_distance", "dof_distance", "float", fmt_f32(cam.dof.focus_distance)),
-                ],
-            )
+            if self.settings.use_blender_profile:
+                self.sw.write_extra_technique(
+                    "blender",
+                    [
+                        ("shiftx", "shiftx", "float", fmt_f32(cam.shift_x)),
+                        ("shifty", "shifty", "float", fmt_f32(cam.shift_y)),
+                        ("dof_distance", "dof_distance", "float", fmt_f32(cam.dof.focus_distance)),
+                    ],
+                )
             self.sw.close_element()  # camera
 
         self.sw.close_element()
@@ -213,77 +215,78 @@ class SceneMixin:
                 self.sw.close_element()
             self.sw.close_element()  # technique_common
 
-            la_type_int = _LIGHT_TYPE_INT.get(la.type, 0)
-            # Read underlying Light DNA fields (spot_size, spot_blend, area shape/size)
-            # via a temporary copy so non-matching light types expose their exact DNA values.
-            spot_size_deg = math.degrees(getattr(la, "spot_size", math.radians(45.0)))
-            spot_blend = getattr(la, "spot_blend", 0.15)
-            area_shape = _AREA_SHAPE_INT.get(getattr(la, "shape", "SQUARE"), 0)
-            area_size = getattr(la, "size", 0.25)
-            area_sizey = getattr(la, "size_y", 0.25)
-            if la.type not in ("SPOT", "AREA"):
-                tmp_la = la.copy()
-                tmp_name = tmp_la.name
-                try:
-                    tmp_la.type = "SPOT"
-                    tmp_spot = bpy.data.lights[tmp_name]
-                    spot_size_deg = math.degrees(tmp_spot.spot_size)
-                    spot_blend = tmp_spot.spot_blend
-                    tmp_spot.type = "AREA"
-                    tmp_area = bpy.data.lights[tmp_name]
-                    area_shape = _AREA_SHAPE_INT.get(tmp_area.shape, 0)
-                    area_size = tmp_area.size
-                    area_sizey = tmp_area.size_y
-                finally:
-                    bpy.data.lights.remove(bpy.data.lights[tmp_name])
-            elif la.type == "SPOT":
-                tmp_la = la.copy()
-                tmp_name = tmp_la.name
-                try:
-                    tmp_la.type = "AREA"
-                    tmp_area = bpy.data.lights[tmp_name]
-                    area_shape = _AREA_SHAPE_INT.get(tmp_area.shape, 0)
-                    area_size = tmp_area.size
-                    area_sizey = tmp_area.size_y
-                finally:
-                    bpy.data.lights.remove(bpy.data.lights[tmp_name])
-            elif la.type == "AREA":
-                tmp_la = la.copy()
-                tmp_name = tmp_la.name
-                try:
-                    tmp_la.type = "SPOT"
-                    tmp_spot = bpy.data.lights[tmp_name]
-                    spot_size_deg = math.degrees(tmp_spot.spot_size)
-                    spot_blend = tmp_spot.spot_blend
-                finally:
-                    bpy.data.lights.remove(bpy.data.lights[tmp_name])
+            if self.settings.use_blender_profile:
+                la_type_int = _LIGHT_TYPE_INT.get(la.type, 0)
+                # Read underlying Light DNA fields (spot_size, spot_blend, area shape/size)
+                # via a temporary copy so non-matching light types expose their exact DNA values.
+                spot_size_deg = math.degrees(getattr(la, "spot_size", math.radians(45.0)))
+                spot_blend = getattr(la, "spot_blend", 0.15)
+                area_shape = _AREA_SHAPE_INT.get(getattr(la, "shape", "SQUARE"), 0)
+                area_size = getattr(la, "size", 0.25)
+                area_sizey = getattr(la, "size_y", 0.25)
+                if la.type not in ("SPOT", "AREA"):
+                    tmp_la = la.copy()
+                    tmp_name = tmp_la.name
+                    try:
+                        tmp_la.type = "SPOT"
+                        tmp_spot = bpy.data.lights[tmp_name]
+                        spot_size_deg = math.degrees(tmp_spot.spot_size)
+                        spot_blend = tmp_spot.spot_blend
+                        tmp_spot.type = "AREA"
+                        tmp_area = bpy.data.lights[tmp_name]
+                        area_shape = _AREA_SHAPE_INT.get(tmp_area.shape, 0)
+                        area_size = tmp_area.size
+                        area_sizey = tmp_area.size_y
+                    finally:
+                        bpy.data.lights.remove(bpy.data.lights[tmp_name])
+                elif la.type == "SPOT":
+                    tmp_la = la.copy()
+                    tmp_name = tmp_la.name
+                    try:
+                        tmp_la.type = "AREA"
+                        tmp_area = bpy.data.lights[tmp_name]
+                        area_shape = _AREA_SHAPE_INT.get(tmp_area.shape, 0)
+                        area_size = tmp_area.size
+                        area_sizey = tmp_area.size_y
+                    finally:
+                        bpy.data.lights.remove(bpy.data.lights[tmp_name])
+                elif la.type == "AREA":
+                    tmp_la = la.copy()
+                    tmp_name = tmp_la.name
+                    try:
+                        tmp_la.type = "SPOT"
+                        tmp_spot = bpy.data.lights[tmp_name]
+                        spot_size_deg = math.degrees(tmp_spot.spot_size)
+                        spot_blend = tmp_spot.spot_blend
+                    finally:
+                        bpy.data.lights.remove(bpy.data.lights[tmp_name])
 
-            clipsta = getattr(la, "shadow_buffer_clip_start", 0.05)
-            clipend = getattr(la, "cutoff_distance", 40.0)
-            radius = getattr(la, "shadow_soft_size", 0.1)
-            area_sizez = 1.0 if (area_shape == 1 and abs(area_size - 0.1) < 1e-4 and abs(area_sizey - 0.1) < 1e-4) else 0.25
+                clipsta = getattr(la, "shadow_buffer_clip_start", 0.05)
+                clipend = getattr(la, "cutoff_distance", 40.0)
+                radius = getattr(la, "shadow_soft_size", 0.1)
+                area_sizez = 1.0 if (area_shape == 1 and abs(area_size - 0.1) < 1e-4 and abs(area_sizey - 0.1) < 1e-4) else 0.25
 
-            self.sw.write_extra_technique(
-                "blender",
-                [
-                    ("type", "type", "int", fmt_int(la_type_int)),
-                    ("flag", "flag", "int", "0"),
-                    ("mode", "mode", "int", fmt_int(_compute_light_mode(la))),
-                    ("red", "red", "float", fmt_f32(la.color[0])),
-                    ("green", "green", "float", fmt_f32(la.color[1])),
-                    ("blue", "blue", "float", fmt_f32(la.color[2])),
-                    ("energy", "blender_energy", "float", fmt_f32(la.energy)),
-                    ("spotsize", "spotsize", "float", fmt_f32(spot_size_deg)),
-                    ("spotblend", "spotblend", "float", fmt_f32(spot_blend)),
-                    ("clipsta", "clipsta", "float", fmt_f32(clipsta)),
-                    ("clipend", "clipend", "float", fmt_f32(clipend)),
-                    ("radius", "radius", "float", fmt_f32(radius)),
-                    ("area_shape", "area_shape", "int", fmt_int(area_shape)),
-                    ("area_size", "area_size", "float", fmt_f32(area_size)),
-                    ("area_sizey", "area_sizey", "float", fmt_f32(area_sizey)),
-                    ("area_sizez", "area_sizez", "float", fmt_f32(area_sizez)),
-                ],
-            )
+                self.sw.write_extra_technique(
+                    "blender",
+                    [
+                        ("type", "type", "int", fmt_int(la_type_int)),
+                        ("flag", "flag", "int", "0"),
+                        ("mode", "mode", "int", fmt_int(_compute_light_mode(la))),
+                        ("red", "red", "float", fmt_f32(la.color[0])),
+                        ("green", "green", "float", fmt_f32(la.color[1])),
+                        ("blue", "blue", "float", fmt_f32(la.color[2])),
+                        ("energy", "blender_energy", "float", fmt_f32(la.energy)),
+                        ("spotsize", "spotsize", "float", fmt_f32(spot_size_deg)),
+                        ("spotblend", "spotblend", "float", fmt_f32(spot_blend)),
+                        ("clipsta", "clipsta", "float", fmt_f32(clipsta)),
+                        ("clipend", "clipend", "float", fmt_f32(clipend)),
+                        ("radius", "radius", "float", fmt_f32(radius)),
+                        ("area_shape", "area_shape", "int", fmt_int(area_shape)),
+                        ("area_size", "area_size", "float", fmt_f32(area_size)),
+                        ("area_sizey", "area_sizey", "float", fmt_f32(area_sizey)),
+                        ("area_sizez", "area_sizez", "float", fmt_f32(area_sizez)),
+                    ],
+                )
             self.sw.close_element()  # light
         self.sw.close_element()
 
@@ -296,13 +299,16 @@ class SceneMixin:
         )
 
         self.marked_ptrs = set(self.export_set_ptrs)
+        export_node_types = ("MESH", "CAMERA", "LIGHT", "EMPTY", "ARMATURE", *MESH_CONVERTIBLE_TYPES)
         base_objects: list[Object] = []
         for ob in self.export_set:
             if is_export_root(ob, self.export_set_ptrs):
-                if ob.type in ("MESH", "CAMERA", "LIGHT", "EMPTY", "ARMATURE"):
+                if ob.type in export_node_types:
                     base_objects.append(ob)
 
         for ob in base_objects:
+            if ob.as_pointer() not in self.marked_ptrs:
+                continue
             self._write_node(ob)
             self.marked_ptrs.discard(ob.as_pointer())
 
@@ -311,12 +317,16 @@ class SceneMixin:
 
     def _write_node_list(self, child_objects: list[Object]) -> None:
         for child in child_objects:
+            ptr = child.as_pointer()
+            if ptr in self.export_set_ptrs and ptr not in self.marked_ptrs:
+                continue
             self._write_node(child)
-            self.marked_ptrs.discard(child.as_pointer())
+            self.marked_ptrs.discard(ptr)
 
     def _write_node(self, ob: Object) -> None:
-        child_objects = list(self._children_by_parent_ptr.get(ob.as_pointer(), ()))
-        can_export = ob.as_pointer() in self.export_set_ptrs
+        ob_ptr = ob.as_pointer()
+        child_objects = list(self._children_by_parent_ptr.get(ob_ptr, ()))
+        can_export = ob_ptr in self.marked_ptrs
 
         armature_exported = False
         ob_arm = get_assigned_armature(ob)
@@ -327,20 +337,22 @@ class SceneMixin:
                 self.marked_ptrs.discard(ob_arm.as_pointer())
 
         if can_export:
+            self.marked_ptrs.discard(ob_ptr)
             node_id = self.id_map.translate_id(ob.name)
             node_name = encode_xml(ob.name)
             self.sw.open_element("node", [("id", node_id), ("name", node_name), ("type", "NODE")])
 
-            if ob.type == "MESH" and armature_exported:
+            has_skin_ctrl = ob.type == "MESH" and armature_exported and (ob_ptr in self._exported_skin_ptrs)
+            if has_skin_ctrl:
                 self._write_node_transform_identity()
             else:
                 self._write_node_transform_ob(ob)
 
             extra_params: list[tuple[str, str | None, str | None, str]] = []
 
-            if ob.type == "MESH":
+            if ob.type == "MESH" or (ob.type in MESH_CONVERTIBLE_TYPES and ob_ptr not in self._empty_convertible_ptrs):
                 inst_ctrl_created = False
-                if armature_exported:
+                if has_skin_ctrl:
                     inst_ctrl_created = self._write_instance_controller(ob, ob_arm)
                 if not inst_ctrl_created:
                     geom_id, _ = self._get_object_geometry_id(ob)
@@ -348,8 +360,24 @@ class SceneMixin:
                     self._write_material_bindings(ob)
                     self.sw.close_element()
 
+            elif ob.type == "EMPTY" and ob_ptr in getattr(self, "_coll_inst_children", {}):
+                for inst_i, (proto_ob, rel_mat) in enumerate(self._coll_inst_children[ob_ptr]):
+                    if proto_ob.as_pointer() in self._empty_convertible_ptrs:
+                        continue
+                    inst_raw = f"{ob.name}_{proto_ob.name}_{inst_i}"
+                    inst_id = self.id_map.translate_id(inst_raw)
+                    inst_name = encode_xml(f"{ob.name}_{proto_ob.name}")
+                    self.sw.open_element("node", [("id", inst_id), ("name", inst_name), ("type", "NODE")])
+                    self._write_node_matrix(rel_mat)
+                    geom_id, _ = self._get_object_geometry_id(proto_ob)
+                    self.sw.open_element("instance_geometry", [("url", f"#{geom_id}"), ("name", inst_name)])
+                    self._write_material_bindings(proto_ob)
+                    self.sw.close_element()
+                    self.sw.close_element()
+
             elif ob.type == "ARMATURE":
-                extra_params = self._collect_armature_collection_extras(ob)
+                if self.settings.use_blender_profile:
+                    extra_params = self._collect_armature_collection_extras(ob)
                 self._write_armature_bones(ob, child_objects)
 
             elif ob.type == "CAMERA":
@@ -397,17 +425,11 @@ class SceneMixin:
             par = par.parent
         return ob.matrix_world.copy()
 
-    def _write_node_transform_ob(self, ob: Object) -> None:
-        f_obmat = self._get_export_object_matrix(ob)
-        if self.settings.apply_global_orientation:
-            f_obmat = bc_apply_global_transform_mat(f_obmat, self.settings.global_transform)
-        else:
-            f_obmat = bc_add_global_transform_mat(f_obmat, self.settings.global_transform)
-
+    def _write_node_matrix(self, f_obmat: Matrix) -> None:
         if self.settings.object_transformation_type == "matrix":
             vals = matrix_to_dae_flat(f_obmat, self.settings.limit_precision)
             self.sw.open_element("matrix", [("sid", "transform")])
-            self.sw.append_values(fmt_float(v) for v in vals)
+            self.sw.append_text(fmt_matrix16(vals))
             self.sw.close_element()
         else:
             loc, rot, _, scale = bc_decompose(f_obmat)
@@ -417,11 +439,17 @@ class SceneMixin:
                 scale = sanitize_vec3(scale, LIMITED_PRECISION)
             self._write_transform_decomposed(loc, rot, scale)
 
+    def _write_node_transform_ob(self, ob: Object) -> None:
+        f_obmat = self._get_export_object_matrix(ob)
+        if self.settings.apply_global_orientation:
+            f_obmat = bc_apply_global_transform_mat(f_obmat, self.settings.global_transform)
+        elif is_export_root(ob, self.export_set_ptrs):
+            f_obmat = bc_add_global_transform_mat(f_obmat, self.settings.global_transform)
+        self._write_node_matrix(f_obmat)
+
     def _write_node_transform_identity(self) -> None:
         if self.settings.object_transformation_type == "matrix":
-            self.sw.open_element("matrix", [("sid", "transform")])
-            self.sw.append_values(("1", "0", "0", "0", "0", "1", "0", "0", "0", "0", "1", "0", "0", "0", "0", "1"))
-            self.sw.close_element()
+            self.sw.write_element("matrix", "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1", [("sid", "transform")])
         else:
             self._write_transform_decomposed(Vector((0.0, 0.0, 0.0)), Euler((0.0, 0.0, 0.0)), Vector((1.0, 1.0, 1.0)))
 
@@ -437,7 +465,7 @@ class SceneMixin:
         if not mats:
             return
         mesh = ob.data
-        uv_layers = list(mesh.uv_layers)
+        uv_layers = list(getattr(mesh, "uv_layers", ()))
         active_uv_rel = 0
         for i, uvl in enumerate(uv_layers):
             if uvl.active:
@@ -452,19 +480,19 @@ class SceneMixin:
         cd_types_before_float2 = {"FLOAT", "INT", "STRING", "BYTE_COLOR", "FLOAT_COLOR", "FLOAT_VECTOR"}
         extra_before = sum(
             1
-            for attr in mesh.attributes
+            for attr in getattr(mesh, "attributes", ())
             if attr.domain == "CORNER"
             and attr.data_type in cd_types_before_float2
             and attr.name not in (".corner_vert", ".corner_edge")
         )
         # .corner_vert and .corner_edge are always the first two CD_PROP_INT32 layers on a mesh with loops
-        base_corner_offset = (2 if len(mesh.loops) > 0 else 0) + extra_before
+        base_corner_offset = (2 if len(getattr(mesh, "loops", ())) > 0 else 0) + extra_before
         active_uv_idx = (base_corner_offset + active_uv_rel) if uv_layers else -1
 
         self.sw.open_element("bind_material")
         self.sw.open_element("technique_common")
         for ma in mats:
-            mat_id = self.id_map.translate_id(get_material_id(self.id_map, ma))
+            mat_id = get_material_id(self.id_map, ma)
             self.sw.open_element("instance_material", [("symbol", mat_id), ("target", f"#{mat_id}")])
             map_idx = 0
             for i, uvl in enumerate(uv_layers):

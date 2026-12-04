@@ -93,7 +93,6 @@ class DocumentImporter(ArchiveMixin, MaterialsMixin, MeshMixin, RigMixin, Animat
         self.up_axis: str = "Z_UP"
         self.unit_name: str = "meter"
         self.unit_meter: float = 1.0
-        self.import_from_version: str = ""
 
         # Parsed library maps
         self.images_by_id: dict[str, bpy.types.Image] = {}
@@ -103,6 +102,9 @@ class DocumentImporter(ArchiveMixin, MaterialsMixin, MeshMixin, RigMixin, Animat
         self.lights_by_id: dict[str, bpy.types.Light] = {}
         self.meshes_by_id: dict[str, Mesh] = {}
         self.mesh_mat_prims: dict[str, dict[str, np.ndarray]] = {}
+        self.mesh_sym_slots: dict[str, dict[str, int]] = {}
+        self.mesh_extra_vert_src: dict[str, np.ndarray] = {}
+        self.mesh_extra_vgroups: dict[str, list[tuple[str, list[tuple[int, float]]]]] = {}
         self.skins_by_id: dict[str, _SkinData] = {}
         self.morphs_by_id: dict[str, _MorphData] = {}
         self.lib_nodes_by_id: dict[str, ET.Element] = {}
@@ -125,8 +127,9 @@ class DocumentImporter(ArchiveMixin, MaterialsMixin, MeshMixin, RigMixin, Animat
         self.joint_elem_by_sid: dict[str, ET.Element] = {}
         self.joint_elem_by_id: dict[str, ET.Element] = {}
         self.joint_arm_by_id: dict[str, Object] = {}
+        self.joint_arm_by_elem: dict[int, Object] = {}
         self.joint_bone_name_by_id: dict[str, str] = {}
-        self.joint_parent_elem_by_id: dict[str, ET.Element | None] = {}
+        self.joint_bone_name_by_elem: dict[int, str] = {}
 
     def import_document(self) -> bool:
         if not self.settings.filepath or not os.path.exists(self.settings.filepath):
@@ -146,7 +149,9 @@ class DocumentImporter(ArchiveMixin, MaterialsMixin, MeshMixin, RigMixin, Animat
                 with zipfile.ZipFile(self.settings.filepath, "r") as zf:
                     self._archive_zf = zf
                     self._build_archive_index(zf)
-                    dae_entries, from_manifest = self._find_archive_daes(zf)
+                    dae_entries, from_manifest = self._find_archive_daes(
+                        zf, ignore_manifest=self.settings.archive_entry_filter is not None
+                    )
                     if not dae_entries:
                         self.errors.append(
                             f"No .dae file found inside archive: {self._archive_basename}"
@@ -351,10 +356,11 @@ class DocumentImporter(ArchiveMixin, MaterialsMixin, MeshMixin, RigMixin, Animat
             self._read_library_effects(lib)
         for lib in _find_children(root, "library_materials"):
             self._read_library_materials(lib)
-        for lib in _find_children(root, "library_cameras"):
-            self._read_library_cameras(lib)
-        for lib in _find_children(root, "library_lights"):
-            self._read_library_lights(lib)
+        if self.settings.node_filter is None:
+            for lib in _find_children(root, "library_cameras"):
+                self._read_library_cameras(lib)
+            for lib in _find_children(root, "library_lights"):
+                self._read_library_lights(lib)
         for lib in _find_children(root, "library_geometries"):
             self._read_library_geometries(lib)
         for lib in _find_children(root, "library_controllers"):
@@ -399,44 +405,4 @@ class DocumentImporter(ArchiveMixin, MaterialsMixin, MeshMixin, RigMixin, Animat
 
         self.view_layer.update()
         return True
-
-    # ------------------------------------------------------------------
-    # <asset>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_images>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_effects> & <library_materials>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_cameras>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_lights>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_geometries>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_controllers>
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_visual_scenes> Node Processing
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # Armatures, Skinning & Shape Keys
-    # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # <library_animations>
-    # ------------------------------------------------------------------
 

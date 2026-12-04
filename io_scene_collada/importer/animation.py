@@ -11,7 +11,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mathutils import Matrix, Vector
+import bpy
+from mathutils import Euler, Matrix, Vector
 
 from ..collada_utils import (
     create_fcurve_on_channelbag,
@@ -126,6 +127,8 @@ class AnimationMixin:
             return
         fps = self.scene.render.fps / self.scene.render.fps_base
 
+        joint_decomposed: dict[str, list[tuple[str, str, _AnimChannelData]]] = {}
+
         for ch in self.animations:
             if "/" not in ch.target:
                 continue
@@ -144,9 +147,7 @@ class AnimationMixin:
                 if ch.stride == 16:
                     self._apply_joint_matrix_animation(ob_arm, bname, jnode, ch, fps)
                 else:
-                    self._apply_decomposed_animation(
-                        ob_arm, f'pose.bones["{bname}"].', prop_name, axis_part, ch, fps, node_elem=jnode
-                    )
+                    joint_decomposed.setdefault(target_id, []).append((prop_name, axis_part, ch))
                 continue
 
             # Check if target is an object node
@@ -166,7 +167,10 @@ class AnimationMixin:
                 _, cbag = ensure_action_and_channelbag(cam)
                 if prop_name == "xfov":
                     fcu = create_fcurve_on_channelbag(cbag, "lens", 0)
-                    vals = [fov_to_focallength(math.radians(v), cam.sensor_width) for v in ch.values]
+                    vals = [
+                        fov_to_focallength(math.radians(max(1e-4, min(179.9999, v))), cam.sensor_width)
+                        for v in ch.values
+                    ]
                     self._populate_fcurve(fcu, ch.times, vals, ch.interps, fps)
                 elif prop_name == "znear":
                     fcu = create_fcurve_on_channelbag(cbag, "clip_start", 0)
@@ -195,6 +199,15 @@ class AnimationMixin:
                     fcu = create_fcurve_on_channelbag(cbag, "spot_blend", 0)
                     self._populate_fcurve(fcu, ch.times, ch.values, ch.interps, fps)
 
+        for target_id, ch_items in joint_decomposed.items():
+            self._apply_joint_decomposed_animations(
+                self.joint_arm_by_id[target_id],
+                self.joint_bone_name_by_id[target_id],
+                self.joint_elem_by_id[target_id],
+                ch_items,
+                fps,
+            )
+
     def _populate_fcurve(
         self,
         fcu,
@@ -207,9 +220,12 @@ class AnimationMixin:
         is_angle: bool = False,
     ) -> None:
         count = min(len(times), len(values))
+        if count <= 0:
+            return
+        start = len(fcu.keyframe_points)
         fcu.keyframe_points.add(count)
         for i in range(count):
-            kp = fcu.keyframe_points[i]
+            kp = fcu.keyframe_points[start + i]
             kp.co = (times[i] * fps, values[i])
             interp = interps[i] if i < len(interps) else "LINEAR"
             if interp == "BEZIER":
@@ -279,7 +295,7 @@ class AnimationMixin:
             self.warnings.append(f"Bone '{bname}': singular rest matrix in matrix animation; skipped")
             return
 
-        prefix = f'pose.bones["{bname}"].'
+        prefix = f'pose.bones["{bpy.utils.escape_identifier(bname)}"].'
         locs: list[list[float]] = [[], [], []]
         quats: list[list[float]] = [[], [], [], []]
         scales: list[list[float]] = [[], [], []]
@@ -305,6 +321,151 @@ class AnimationMixin:
         for a in range(3):
             fcu = create_fcurve_on_channelbag(cbag, f"{prefix}scale", a)
             self._populate_fcurve(fcu, times, scales[a], ch.interps, fps)
+
+    def _apply_joint_decomposed_animations(
+        self,
+        ob_arm: Object,
+        bname: str,
+        jnode: ET.Element,
+        ch_items: list[tuple[str, str, _AnimChannelData]],
+        fps: float,
+    ) -> None:
+        """Convert decomposed COLLADA joint-local channels into Blender pose-bone basis (#61)."""
+        bone = ob_arm.data.bones.get(bname)
+        if bone is None:
+            return
+        rest = bone.matrix_local.copy()
+        parent_rest = bone.parent.matrix_local.copy() if bone.parent else Matrix.Identity(4)
+
+        # Base local T/R/S from the joint node's own elements (fallback for unanimated axes)
+        base_loc = [0.0, 0.0, 0.0]
+        base_rot = [0.0, 0.0, 0.0]
+        base_scale = [1.0, 1.0, 1.0]
+        for child in jnode:
+            tag = _strip_ns(child.tag)
+            if tag == "translate":
+                vals = _parse_floats(child.text)
+                if len(vals) >= 3:
+                    base_loc = [vals[0], vals[1], vals[2]]
+            elif tag == "scale":
+                vals = _parse_floats(child.text)
+                if len(vals) >= 3:
+                    base_scale = [vals[0], vals[1], vals[2]]
+            elif tag == "rotate":
+                vals = _parse_floats(child.text)
+                if len(vals) >= 4:
+                    ax = Vector((abs(vals[0]), abs(vals[1]), abs(vals[2])))
+                    ang = math.radians(vals[3])
+                    if ax.x >= ax.y and ax.x >= ax.z and ax.x > 0.5:
+                        base_rot[0] = ang
+                    elif ax.y >= ax.x and ax.y >= ax.z and ax.y > 0.5:
+                        base_rot[1] = ang
+                    elif ax.z > 0.5:
+                        base_rot[2] = ang
+
+        rest_local = Matrix.LocRotScale(Vector(base_loc), Euler(base_rot, "XYZ"), Vector(base_scale))
+        try:
+            irest = rest.inverted()
+            iparent_rest_local = (parent_rest @ rest_local).inverted()
+        except ValueError:
+            return
+
+        axis_map = {"X": 0, "Y": 1, "Z": 2}
+        # Map (kind, axis) -> (times, values, interps)
+        tracks: dict[tuple[str, int], tuple[list[float], list[float], list[str]]] = {}
+        all_times_set: set[float] = set()
+        for prop_name, axis_part, ch in ch_items:
+            kind, rot_axis = self._resolve_transform_sid(jnode, prop_name)
+            if kind in ("location", "scale"):
+                if ch.stride == 3:
+                    count3 = min(len(ch.times), len(ch.values) // 3)
+                    t3 = ch.times[:count3]
+                    all_times_set.update(t3)
+                    for a in range(3):
+                        tracks[(kind, a)] = (t3, [ch.values[i * 3 + a] for i in range(count3)], ch.interps)
+                else:
+                    a = axis_map.get(axis_part.upper(), 0)
+                    cnt = min(len(ch.times), len(ch.values))
+                    all_times_set.update(ch.times[:cnt])
+                    tracks[(kind, a)] = (ch.times[:cnt], ch.values[:cnt], ch.interps)
+            elif kind == "rotation" and rot_axis >= 0:
+                cnt = min(len(ch.times), len(ch.values))
+                all_times_set.update(ch.times[:cnt])
+                tracks[("rotation", rot_axis)] = (
+                    ch.times[:cnt],
+                    [math.radians(v) for v in ch.values[:cnt]],
+                    ch.interps,
+                )
+
+        if not all_times_set:
+            return
+        all_times = sorted(all_times_set)
+
+        def _sample(ts: list[float], vs: list[float], t: float) -> float:
+            if not ts:
+                return 0.0
+            if t <= ts[0] or len(ts) == 1:
+                return vs[0]
+            if t >= ts[-1]:
+                return vs[-1]
+            for j in range(len(ts) - 1):
+                t0, t1 = ts[j], ts[j + 1]
+                if t0 <= t <= t1:
+                    if t1 == t0:
+                        return vs[j]
+                    u = (t - t0) / (t1 - t0)
+                    return vs[j] + (vs[j + 1] - vs[j]) * u
+            return vs[-1]
+
+        locs: list[list[float]] = [[], [], []]
+        euls: list[list[float]] = [[], [], []]
+        scales: list[list[float]] = [[], [], []]
+        prev_eul: Euler | None = None
+        for t in all_times:
+            loc_t = [
+                _sample(*tracks[("location", a)][:2], t) if ("location", a) in tracks else base_loc[a]
+                for a in range(3)
+            ]
+            rot_t = [
+                _sample(*tracks[("rotation", a)][:2], t) if ("rotation", a) in tracks else base_rot[a]
+                for a in range(3)
+            ]
+            scl_t = [
+                _sample(*tracks[("scale", a)][:2], t) if ("scale", a) in tracks else base_scale[a]
+                for a in range(3)
+            ]
+            matfra = Matrix.LocRotScale(Vector(loc_t), Euler(rot_t, "XYZ"), Vector(scl_t))
+            mat = irest @ parent_rest @ matfra @ iparent_rest_local @ rest
+            p_loc, p_quat, p_scale = mat.decompose()
+            p_eul = p_quat.to_euler("XYZ", prev_eul) if prev_eul is not None else p_quat.to_euler("XYZ")
+            prev_eul = p_eul
+            for a in range(3):
+                locs[a].append(p_loc[a])
+                euls[a].append(p_eul[a])
+                scales[a].append(p_scale[a])
+
+        _, cbag = ensure_action_and_channelbag(ob_arm)
+        pchan = ob_arm.pose.bones.get(bname)
+        if pchan is not None:
+            pchan.rotation_mode = "XYZ"
+        prefix = f'pose.bones["{bpy.utils.escape_identifier(bname)}"].'
+        interps = ["LINEAR"] * len(all_times)
+
+        has_loc = any(k == "location" for k, _ in tracks)
+        has_rot = any(k == "rotation" for k, _ in tracks)
+        has_scl = any(k == "scale" for k, _ in tracks)
+        if has_loc:
+            for a in range(3):
+                fcu = create_fcurve_on_channelbag(cbag, f"{prefix}location", a)
+                self._populate_fcurve(fcu, all_times, locs[a], interps, fps)
+        if has_rot:
+            for a in range(3):
+                fcu = create_fcurve_on_channelbag(cbag, f"{prefix}rotation_euler", a)
+                self._populate_fcurve(fcu, all_times, euls[a], interps, fps, is_angle=True)
+        if has_scl:
+            for a in range(3):
+                fcu = create_fcurve_on_channelbag(cbag, f"{prefix}scale", a)
+                self._populate_fcurve(fcu, all_times, scales[a], interps, fps)
 
     def _resolve_transform_sid(self, node_elem: ET.Element | None, prop_name: str) -> tuple[str, int]:
         """Resolve a transform sid on node_elem to (kind, rot_axis_idx) for third-party DCCs."""

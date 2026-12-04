@@ -12,6 +12,7 @@ import zipfile
 
 import bpy
 
+from ..beamng.source import read_zip_entry_bounded
 from ..beamng_materials import alt_image_refs, parse_beamng_materials_json
 from .xml_parse import _find_child, _norm_archive_path, _parse_xml_safe
 
@@ -29,11 +30,14 @@ class ArchiveMixin:
             return True
         return parts[-1].startswith("._")
 
-    def _find_archive_daes(self, zf: zipfile.ZipFile) -> tuple[list[tuple[str, zipfile.ZipInfo]], bool]:
+    def _find_archive_daes(
+        self, zf: zipfile.ZipFile, *, ignore_manifest: bool = False
+    ) -> tuple[list[tuple[str, zipfile.ZipInfo]], bool]:
         """Discover .dae entries inside an open ZipFile.
 
         Returns (entries, from_manifest):
-        - If manifest.xml specifies a valid <dae_root>, returns ([root], True).
+        - If manifest.xml specifies a valid <dae_root> (and ignore_manifest is False),
+          returns ([root], True).
         - Otherwise returns all .dae entries ranked so the one matching the archive
           name (and shallowest path) comes first, with deterministic alphabetical tie-breaking.
         """
@@ -48,21 +52,22 @@ class ArchiveMixin:
             elif low.endswith(".dae"):
                 dae_entries.append((norm_name, info))
 
-        for m_norm, m_info in manifest_entries:
-            try:
-                m_bytes = self._read_zip_entry(zf, m_info)
-                mroot = _parse_xml_safe(m_bytes).getroot()
-                dae_root_el = _find_child(mroot, "dae_root")
-                if dae_root_el is not None and dae_root_el.text:
-                    rel = dae_root_el.text.strip()
-                    m_dir = m_norm.rsplit("/", 1)[0] if "/" in m_norm else ""
-                    found = self._lookup_archive_path(m_dir, rel)
-                    if found is not None:
-                        return [found], True
-            except ValueError:
-                raise
-            except Exception as e:
-                self.warnings.append(f"Could not parse archive manifest.xml: {e}")
+        if not ignore_manifest:
+            for m_norm, m_info in manifest_entries:
+                try:
+                    m_bytes = self._read_zip_entry(zf, m_info)
+                    mroot = _parse_xml_safe(m_bytes).getroot()
+                    dae_root_el = _find_child(mroot, "dae_root")
+                    if dae_root_el is not None and dae_root_el.text:
+                        rel = dae_root_el.text.strip()
+                        m_dir = m_norm.rsplit("/", 1)[0] if "/" in m_norm else ""
+                        found = self._lookup_archive_path(m_dir, rel)
+                        if found is not None:
+                            return [found], True
+                except ValueError:
+                    raise
+                except Exception as e:
+                    self.warnings.append(f"Could not parse archive manifest.xml: {e}")
 
         zip_stem = os.path.splitext(self._archive_basename)[0].lower()
 
@@ -95,8 +100,8 @@ class ArchiveMixin:
         # Shallowest (closest to vehicle root) first, then alphabetical
         mat_entries.sort(key=lambda item: (item[0].count("/"), item[0].lower()))
         for norm_name, info in mat_entries:
+            raw = self._read_zip_entry(zf, info)
             try:
-                raw = self._read_zip_entry(zf, info)
                 parsed = parse_beamng_materials_json(raw.decode("utf-8", errors="replace"))
                 self._merge_beamng_mat_maps(parsed)
             except Exception as e:
@@ -120,25 +125,15 @@ class ArchiveMixin:
                 self.warnings.append(f"Could not parse '{os.path.basename(path)}': {e}")
 
     def _read_zip_entry(self, zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
-        file_size = info.file_size
-        if file_size > _MAX_ZIP_ENTRY_BYTES:
-            raise ValueError(
-                f"Archive entry '{info.filename}' exceeds 1 GiB uncompressed limit ({file_size} bytes)"
-            )
-        if self._archive_bytes_read + file_size > _MAX_ZIP_TOTAL_BYTES:
-            raise ValueError(
-                f"Archive total uncompressed size exceeds 4 GiB limit at '{info.filename}'"
-            )
-        if file_size > _ZIP_RATIO_THRESHOLD_BYTES:
-            ratio = file_size / max(info.compress_size, 1)
-            if ratio > _MAX_ZIP_RATIO:
-                raise ValueError(
-                    f"Archive entry '{info.filename}' exceeds compression ratio limit "
-                    f"({ratio:.1f}x > {_MAX_ZIP_RATIO:.0f}x for {file_size} bytes)"
-                )
-        data = zf.read(info)
-        if len(data) > _MAX_ZIP_ENTRY_BYTES or self._archive_bytes_read + len(data) > _MAX_ZIP_TOTAL_BYTES:
-            raise ValueError(f"Archive entry '{info.filename}' exceeded uncompressed size limit during read")
+        data = read_zip_entry_bounded(
+            zf,
+            info,
+            max_entry_bytes=_MAX_ZIP_ENTRY_BYTES,
+            max_total_bytes=_MAX_ZIP_TOTAL_BYTES,
+            bytes_read=self._archive_bytes_read,
+            ratio_threshold_bytes=_ZIP_RATIO_THRESHOLD_BYTES,
+            max_ratio=_MAX_ZIP_RATIO,
+        )
         self._archive_bytes_read += len(data)
         return data
 
@@ -248,7 +243,11 @@ class ArchiveMixin:
         norm_entry, info = hit
         cached = self._archive_images_by_entry.get(norm_entry)
         if cached is not None:
-            return cached
+            try:
+                _ = cached.name
+                return cached
+            except ReferenceError:
+                self._archive_images_by_entry.pop(norm_entry, None)
         assert self._archive_zf is not None
         data = self._read_zip_entry(self._archive_zf, info)
         if not data:

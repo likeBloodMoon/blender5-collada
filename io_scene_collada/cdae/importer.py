@@ -267,131 +267,6 @@ def _merge_verts_by_distance(
     return merged_verts, remapped[kept], kept, old_to_new
 
 
-def _resolve_duplicate_faces(
-    verts: np.ndarray,
-    tris: np.ndarray,
-    tri_mats: np.ndarray,
-    uv0_loops: np.ndarray | None,
-    uv1_loops: np.ndarray | None,
-    col_loops: np.ndarray | None,
-    norm_loops: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int, int, np.ndarray]:
-    """Classify triangles sharing the same 3 vertices into double-sided, layered, or truly identical.
-
-    - Opposite winding (same vertex set, reversed cyclic order): intentional double-sided
-      geometry -> kept with dedicated unwelded vertex copies.
-    - Same winding, different material or differing per-corner UV0/UV1/color/normal:
-      overlay/decal layer -> kept with dedicated unwelded vertex copies.
-    - Same winding AND identical material, UV0, UV1, color, and normal (within tolerance):
-      truly identical duplicate junk -> dropped along with its loop data.
-
-    Returns (verts, tris, kept_mask, double_sided_kept, layered_kept, exact_dups_removed, extra_vert_sources).
-    """
-    n_tris = len(tris)
-    empty_src = np.empty(0, dtype=np.int32)
-    if n_tris <= 1:
-        return verts, tris, np.ones(n_tris, dtype=bool), 0, 0, 0, empty_src
-
-    sorted_tris = np.sort(tris, axis=1)
-    _, inv, counts = np.unique(sorted_tris, axis=0, return_inverse=True, return_counts=True)
-    if not (counts > 1).any():
-        return verts, tris, np.ones(n_tris, dtype=bool), 0, 0, 0, empty_src
-
-    a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
-    parity = (a < b).astype(np.int8) + (b < c).astype(np.int8) + (c < a).astype(np.int8)
-
-    dup_face_idx = np.flatnonzero(counts[inv] > 1)
-    order = np.argsort(inv[dup_face_idx], kind="stable")
-    dup_face_idx = dup_face_idx[order]
-    dup_groups = inv[dup_face_idx]
-    split_pts = np.flatnonzero(np.diff(dup_groups)) + 1
-    groups = np.split(dup_face_idx, split_pts)
-
-    uv0_f = uv0_loops.reshape(n_tris, 3, 2) if uv0_loops is not None else None
-    uv1_f = uv1_loops.reshape(n_tris, 3, 2) if uv1_loops is not None else None
-    col_f = col_loops.reshape(n_tris, 3, 4) if col_loops is not None else None
-    norm_f = norm_loops.reshape(n_tris, 3, 3) if norm_loops is not None else None
-
-    def _same_face_attrs(f0: int, fk: int) -> bool:
-        if int(tri_mats[f0]) != int(tri_mats[fk]):
-            return False
-        t0 = tris[f0].tolist()
-        tk = tris[fk].tolist()
-        # Same winding implies cyclic rotation aligns the 3 corners
-        shift = tk.index(t0[0])
-        perm = [shift, (shift + 1) % 3, (shift + 2) % 3]
-        if uv0_f is not None and float(np.abs(uv0_f[f0] - uv0_f[fk][perm]).max()) > 1e-4:
-            return False
-        if uv1_f is not None and float(np.abs(uv1_f[f0] - uv1_f[fk][perm]).max()) > 1e-4:
-            return False
-        if col_f is not None and float(np.abs(col_f[f0] - col_f[fk][perm]).max()) > 2e-3:
-            return False
-        if norm_f is not None and float(np.abs(norm_f[f0] - norm_f[fk][perm]).max()) > 1e-3:
-            return False
-        return True
-
-    keep_mask = np.ones(n_tris, dtype=bool)
-    # layer_faces[layer_idx] = list of face indices assigned to unwelded vertex layer (layer_idx >= 1)
-    layer_faces: list[list[int]] = []
-    double_sided_kept = 0
-    layered_kept = 0
-    exact_dups_removed = 0
-
-    for grp in groups:
-        # Track kept faces in this vertex-set group: list of (face_idx, winding)
-        kept_in_grp: list[tuple[int, int]] = []
-        for fi in grp.tolist():
-            w = int(parity[fi])
-            is_exact_dup = False
-            has_same_winding = False
-            for prev_fi, prev_w in kept_in_grp:
-                if prev_w == w:
-                    has_same_winding = True
-                    if _same_face_attrs(prev_fi, fi):
-                        is_exact_dup = True
-                        break
-            if is_exact_dup:
-                keep_mask[fi] = False
-                exact_dups_removed += 1
-                continue
-
-            layer_slot = len(kept_in_grp)
-            kept_in_grp.append((fi, w))
-            if layer_slot == 0:
-                continue  # stays on base merged vertex layer 0
-            if not has_same_winding:
-                double_sided_kept += 1
-            else:
-                layered_kept += 1
-            while len(layer_faces) < layer_slot:
-                layer_faces.append([])
-            layer_faces[layer_slot - 1].append(fi)
-
-    out_tris = tris.copy()
-    out_verts = verts
-    extra_src_parts: list[np.ndarray] = []
-
-    if layer_faces:
-        vert_parts = [verts]
-        cur_base = len(verts)
-        for lf in layer_faces:
-            lf_arr = np.array(lf, dtype=np.int32)
-            lf_verts = np.unique(out_tris[lf_arr])
-            vert_parts.append(verts[lf_verts].copy())
-            remap = np.arange(len(verts), dtype=np.int32)
-            remap[lf_verts] = np.arange(cur_base, cur_base + len(lf_verts), dtype=np.int32)
-            out_tris[lf_arr] = remap[out_tris[lf_arr]]
-            extra_src_parts.append(lf_verts.astype(np.int32, copy=False))
-            cur_base += len(lf_verts)
-        out_verts = np.vstack(vert_parts)
-
-    extra_src = np.concatenate(extra_src_parts) if extra_src_parts else empty_src
-    if exact_dups_removed > 0:
-        out_tris = out_tris[keep_mask]
-
-    return out_verts, out_tris, keep_mask, double_sided_kept, layered_kept, exact_dups_removed, extra_src
-
-
 class CdaeImporter:
     """Imports a BeamNG .cdae v31 file into the active Blender scene."""
 
@@ -424,6 +299,7 @@ class CdaeImporter:
             return False
 
         self.warnings.extend(shape.warnings)
+        self.infos.extend(shape.infos)
         if shape.num_sequences > 0:
             self.infos.append(
                 f"Skipped {shape.num_sequences} animation sequence(s) (sequences are not imported)"
@@ -436,11 +312,29 @@ class CdaeImporter:
 
         # Compute node local & world matrices
         n_nodes = len(shape.nodes)
+        # Blenux io_beamng_dae stores static object scale in nodeAlignedScales with 0 sequences (#13)
+        use_aligned_scales = False
+        if (
+            shape.num_sequences == 0
+            and n_nodes > 0
+            and len(shape.node_aligned_scales) == n_nodes
+            and np.isfinite(shape.node_aligned_scales).all()
+            and bool(np.any(np.abs(shape.node_aligned_scales - 1.0) > 1e-4))
+        ):
+            use_aligned_scales = True
+            self.warnings.append(
+                "File stores object scale in nodeAlignedScales (non-standard); BeamNG may ignore it"
+            )
+
         local_mats: list[Matrix] = []
         for i in range(n_nodes):
             t = Vector(shape.default_translations[i].tolist()) if i < len(shape.default_translations) else Vector((0, 0, 0))
             q = _quat16_to_blender(shape.default_rotations[i]) if i < len(shape.default_rotations) else Quaternion()
-            local_mats.append(Matrix.Translation(t) @ q.to_matrix().to_4x4())
+            m_loc = Matrix.Translation(t) @ q.to_matrix().to_4x4()
+            if use_aligned_scales:
+                sx, sy, sz = shape.node_aligned_scales[i].tolist()
+                m_loc = m_loc @ Matrix.Diagonal((float(sx), float(sy), float(sz), 1.0))
+            local_mats.append(m_loc)
 
         world_mats: list[Matrix | None] = [None] * n_nodes
 
@@ -489,6 +383,7 @@ class CdaeImporter:
             if not cdae_dir:
                 return None
             pdir = os.path.dirname(cdae_dir)
+            allowed_root = os.path.realpath(pdir if (pdir and pdir != cdae_dir) else cdae_dir)
             for ref in alt_image_refs(raw_ref):
                 norm = ref.replace("\\", os.sep).lstrip(os.sep)
                 bname = os.path.basename(norm)
@@ -504,8 +399,14 @@ class CdaeImporter:
                         os.path.join(pdir, "textures", bname),
                     ))
                 for c in cands:
-                    if c and os.path.isfile(c):
-                        return c
+                    if not c or not os.path.isfile(c):
+                        continue
+                    try:
+                        cand_real = os.path.realpath(c)
+                        if os.path.commonpath([allowed_root, cand_real]) == allowed_root:
+                            return c
+                    except ValueError:
+                        continue
             return None
 
         # Create/reuse materials by name
@@ -527,6 +428,12 @@ class CdaeImporter:
                     ma = bpy.data.materials.new(name=mat.name)
             if beamng_mat_maps:
                 if self._beamng_mat_ctx is not None:
+                    if mat.name.strip().lower() == "invis":
+                        from ..beamng.pbr_nodes import apply_beamng_invis_material
+
+                        apply_beamng_invis_material(ma)
+                        materials.append(ma)
+                        continue
                     glow_target = self._beamng_mat_ctx.resolve_glow_target(mat.name)
                     if glow_target is not None:
                         ma["beamng_glow_source"] = glow_target
@@ -588,6 +495,23 @@ class CdaeImporter:
                                 tn.location = (-300, 300)
                                 tn.image = ima
                                 ntree.links.new(tn.outputs[0], bc_sock)
+            if (
+                mat.pbr_base_color is not None
+                or mat.pbr_roughness is not None
+                or mat.pbr_metallic is not None
+            ):
+                if ma.node_tree is None:
+                    ma.use_nodes = True
+                ntree = ma.node_tree
+                if ntree is not None:
+                    bsdf = next((n for n in ntree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                    if bsdf is not None:
+                        if mat.pbr_base_color is not None and not bsdf.inputs["Base Color"].is_linked:
+                            bsdf.inputs["Base Color"].default_value = mat.pbr_base_color
+                        if mat.pbr_roughness is not None and not bsdf.inputs["Roughness"].is_linked:
+                            bsdf.inputs["Roughness"].default_value = max(0.0, min(1.0, float(mat.pbr_roughness)))
+                        if mat.pbr_metallic is not None and not bsdf.inputs["Metallic"].is_linked:
+                            bsdf.inputs["Metallic"].default_value = max(0.0, min(1.0, float(mat.pbr_metallic)))
             materials.append(ma)
 
         # Select detail levels to import
@@ -834,7 +758,7 @@ class CdaeImporter:
             return None
 
         obj_name = _safe_name(shape.names, int(obj["name_index"]), f"Object_{obj_i}")
-        me, old_to_new = self._build_blender_mesh(c_mesh, obj_name, materials)
+        me, old_to_new, extra_src = self._build_blender_mesh(c_mesh, obj_name, materials)
         if me is None:
             return None
 
@@ -846,7 +770,7 @@ class CdaeImporter:
         node_idx = int(obj["node_index"])
         if c_mesh.mesh_type == MESH_TYPE_SKIN and ob_armature is not None:
             ob.parent = ob_armature
-            self._apply_skin_weights(shape, c_mesh, ob, ob_armature, old_to_new)
+            self._apply_skin_weights(shape, c_mesh, ob, ob_armature, old_to_new, extra_src)
         elif direct_node and 0 <= node_idx < len(node_objects) and local_mats is not None:
             ob.matrix_basis = local_mats[node_idx]
             node_objects[node_idx] = ob
@@ -857,13 +781,14 @@ class CdaeImporter:
         c_mesh: CdaeMesh,
         mesh_name: str,
         materials: list,
-    ) -> tuple[object | None, np.ndarray]:
+    ) -> tuple[object | None, np.ndarray, np.ndarray]:
+        empty_i32 = np.empty(0, dtype=np.int32)
         verts_src = c_mesh.verts
         if c_mesh.mesh_type == MESH_TYPE_SKIN and len(verts_src) == 0 and len(c_mesh.initial_verts) > 0:
             verts_src = c_mesh.initial_verts
 
         if len(verts_src) == 0:
-            return None, np.empty(0, dtype=np.int32)
+            return None, empty_i32, empty_i32
 
         # First frame only when num_frames > 1
         n_verts = len(verts_src)
@@ -877,7 +802,7 @@ class CdaeImporter:
 
         tris, tri_mats = _primitives_to_triangles(c_mesh, n_verts, self.warnings, mesh_name)
         if len(tris) == 0:
-            return None, np.empty(0, dtype=np.int32)
+            return None, empty_i32, empty_i32
 
         # Extract per-corner (loop) attributes BEFORE merging vertices so UV/color/normal seams survive
         flat_orig_idx = tris.ravel()
@@ -954,7 +879,7 @@ class CdaeImporter:
             n_double_sided,
             n_layered,
             n_exact_dups,
-            _extra_src,
+            extra_src,
         ) = resolve_duplicate_faces(
             verts,
             tris.ravel(),
@@ -1072,7 +997,7 @@ class CdaeImporter:
                         me.normals_split_custom_set(norm_loops.tolist())
 
         me.update()
-        return me, old_to_new
+        return me, old_to_new, extra_src
 
     def _build_armature(self, shape: CdaeShape, world_mats: list[Matrix | None]):
         arm_data = bpy.data.armatures.new(name="Armature")
@@ -1130,6 +1055,7 @@ class CdaeImporter:
         ob_mesh,
         ob_armature,
         old_to_new: np.ndarray,
+        extra_src: np.ndarray | None = None,
     ) -> None:
         mod = ob_mesh.modifiers.new(name="Armature", type="ARMATURE")
         mod.object = ob_armature
@@ -1137,6 +1063,11 @@ class CdaeImporter:
 
         n_old = len(old_to_new)
         n_new = len(ob_mesh.data.vertices)
+        extra_targets: dict[int, list[int]] = {}
+        if extra_src is not None and extra_src.size > 0:
+            n_base = n_new - int(extra_src.size)
+            for offset, src_vi in enumerate(extra_src.tolist()):
+                extra_targets.setdefault(int(src_vi), []).append(n_base + offset)
         node_map = c_mesh.node_index
         v_idx = c_mesh.vertex_index
         b_idx = c_mesh.bone_index
@@ -1156,7 +1087,7 @@ class CdaeImporter:
             vg = ob_mesh.vertex_groups.get(gname) or ob_mesh.vertex_groups.new(name=gname)
             vgroups.append(vg)
 
-        # Accumulate weights per (bone, merged_vert) so duplicate split verts don't overwrite each other
+        # Accumulate weights per (bone, merged_vert) and copy onto any double-sided/layered duplicates
         for vi, bi, w in zip(v_idx[:count].tolist(), b_idx[:count].tolist(), wts[:count].tolist()):
             if w <= 0.0 or not math.isfinite(w):
                 continue
@@ -1164,4 +1095,6 @@ class CdaeImporter:
                 continue
             new_vi = int(old_to_new[vi])
             if 0 <= new_vi < n_new:
-                vgroups[bi].add([new_vi], float(w), "REPLACE")
+                extras = extra_targets.get(new_vi)
+                target_verts = [new_vi, *extras] if extras else [new_vi]
+                vgroups[bi].add(target_verts, float(w), "REPLACE")
