@@ -19,6 +19,7 @@ Raises JbeamError(msg, line, col) with 1-based line and column on syntax errors.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from typing import Any
@@ -39,6 +40,9 @@ class JbeamError(ValueError):
 _NUM_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 _INT_RE = re.compile(r"[+-]?\d+")
 _WORD_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$.\-]*")
+_WS_COMMAS_RE = re.compile(r"[ \t\r\n,]+")
+_STRIP_COMMENTS_RE = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/|#[^\n]*')
+_STRIP_TRAILING_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,(\s*[}\]])')
 
 _BARE_VALUES: dict[str, Any] = {
     "true": True,
@@ -90,11 +94,15 @@ class _Parser:
         s = self.s
         n = self.n
         i = self.i
+        ws_match = _WS_COMMAS_RE.match
         while i < n:
+            m = ws_match(s, i)
+            if m is not None:
+                i = m.end()
+                if i >= n:
+                    break
             c = s[i]
-            if c in " \t\r\n,":
-                i += 1
-            elif c == "/" and i + 1 < n and s[i + 1] == "/":
+            if c == "/" and i + 1 < n and s[i + 1] == "/":
                 j = s.find("\n", i + 2)
                 i = n if j < 0 else j + 1
             elif c == "/" and i + 1 < n and s[i + 1] == "*":
@@ -114,8 +122,18 @@ class _Parser:
         n = self.n
         start_quote = self.i
         i = start_quote + 1
+        # Fast C scan for the common case: no backslash escape before closing quote
+        q = s.find('"', i)
+        if q < 0:
+            self._error("unterminated string", start_quote)
+        bs = s.find("\\", i, q)
+        if bs < 0:
+            self.i = q + 1
+            return s[i:q]
+
         out: list[str] = []
         chunk_start = i
+        i = bs
         while i < n:
             c = s[i]
             if c == '"':
@@ -139,6 +157,15 @@ class _Parser:
                     out.append(_ESCAPES.get(esc, esc))
                     i += 2
                 chunk_start = i
+                q = s.find('"', i)
+                if q < 0:
+                    self._error("unterminated string", start_quote)
+                bs = s.find("\\", i, q)
+                if bs < 0:
+                    out.append(s[chunk_start:q])
+                    self.i = q + 1
+                    return "".join(out)
+                i = bs
                 continue
             i += 1
         self._error("unterminated string", start_quote)
@@ -237,8 +264,47 @@ class _Parser:
             self.depth -= 1
 
 
+def _exceeds_nesting_depth(val: Any, limit: int) -> bool:
+    """Iterative container nesting-depth check matching MAX_NESTING_DEPTH."""
+    if not isinstance(val, (dict, list)):
+        return False
+    stack: list[tuple[Any, int]] = [(val, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(cur, dict):
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        else:
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+    return False
+
+
+def _try_fast_json_loads(text: str) -> tuple[bool, Any]:
+    """Fast path using CPython's C json.loads after stripping comments and trailing commas."""
+    s = text[1:] if text.startswith("\ufeff") else text
+    if "/" in s or "#" in s:
+        s = _STRIP_COMMENTS_RE.sub(lambda m: m.group(1) or " ", s)
+    if "," in s:
+        s = _STRIP_TRAILING_COMMA_RE.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), s)
+    try:
+        val = json.loads(s, strict=False)
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        return False, None
+    if _exceeds_nesting_depth(val, MAX_NESTING_DEPTH):
+        return False, None
+    return True, val
+
+
 def parse(text: str) -> Any:
     """Parse relaxed JSON / jbeam text into Python values."""
+    ok, fast_val = _try_fast_json_loads(text)
+    if ok:
+        return fast_val
     parser = _Parser(text)
     val = parser.parse_value()
     parser._skip_ws_and_commas()
