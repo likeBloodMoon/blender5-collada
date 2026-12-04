@@ -323,8 +323,9 @@ def test_main_part_name_override_and_cycle_guard() -> None:
         res_c = resolve_config(pc_c, cyc_veh.parts, {})
         assert res_c.main_part == "root"
         assert res_c.cycles >= 1
-        assert any("depth limit" in w.lower() for w in res_c.warnings), (
-            f"Expected depth-limit warning, got {res_c.warnings}"
+        assert len(res_c.parts) == 1, f"Cycle should stop on first revisit, got {len(res_c.parts)} parts"
+        assert any("cycle" in w.lower() for w in res_c.warnings), (
+            f"Expected cycle warning, got {res_c.warnings}"
         )
     except RecursionError:
         raise AssertionError("Self-referencing slot caused RecursionError!")

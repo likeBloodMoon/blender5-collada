@@ -495,7 +495,14 @@ ok_pbr, summary_pbr, warns_pbr, errs_pbr = execute_beamng_import(
 )
 
 ng = bpy.data.node_groups.get(NODE_GROUP_NAME)
+assert ng is not None
+_obj_attrs = {n.attribute_name for n in ng.nodes if n.type == "ATTRIBUTE" and n.attribute_type == "OBJECT"}
+assert len(_obj_attrs) <= 8, f"Exceeds EEVEE GPU_MAX_UNIFORM_ATTR=8: {len(_obj_attrs)} ({sorted(_obj_attrs)})"
 ob_r = bpy.data.objects.get("panel_r")
+_dg = bpy.context.evaluated_depsgraph_get()
+assert "beamng_paint1" in ob_r.evaluated_get(_dg) and "beamng_paint1_pbr" in ob_r.evaluated_get(_dg), (
+    "Evaluated depsgraph object missing paint properties (missing ob.update_tag())"
+)
 ob_g = bpy.data.objects.get("panel_g")
 ob_b = bpy.data.objects.get("panel_b")
 ob_covet = bpy.data.objects.get("covet_body")

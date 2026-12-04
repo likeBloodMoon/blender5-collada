@@ -17,14 +17,15 @@ import bpy
 from ..beamng_materials import (
     BeamngMaterialSpec,
     alt_image_refs,
+    iter_material_lookup_keys,
     lookup_material_spec,
-    parse_beamng_material_specs,
-    parse_beamng_materials_json,
+    parse_beamng_materials_and_specs,
 )
+from .expr import eval_string_expr
 from .lenient_json import parse as loads_lenient_json
 from .pbr_nodes import apply_beamng_invis_material, apply_beamng_pbr_material
 from .resolve import PcPaint, parse_paint_library
-from .source import VehicleSource, _is_ignored_entry, _norm_path
+from .source import VehicleSource, _is_ignored_entry, _norm_path, load_vehicle_source, read_zip_entry_bounded
 
 if TYPE_CHECKING:
     from bpy.types import Image, Material
@@ -58,6 +59,8 @@ class BeamngMaterialContext:
         rename_uvs: bool = False,
         lights_mode: str = "OFF",
         resolved_part_names: list[str] | None = None,
+        resolved_vars: dict | None = None,
+        resolved_components: dict | None = None,
     ) -> None:
         self.sources: list[VehicleSource] = [vehicle_src]
         if common_src is not None and common_src.path != vehicle_src.path:
@@ -67,6 +70,8 @@ class BeamngMaterialContext:
         self.rename_uvs: bool = rename_uvs
         self.lights_mode: str = lights_mode
         self._resolved_part_names: list[str] = list(resolved_part_names) if resolved_part_names else []
+        self._resolved_vars: dict = dict(resolved_vars) if resolved_vars else {}
+        self._resolved_components: dict = dict(resolved_components) if resolved_components else {}
         self.import_token: str = uuid.uuid4().hex
         self.mat_maps: dict[str, list[str]] = {}
         self.mat_specs: dict[str, BeamngMaterialSpec] = {}
@@ -78,8 +83,10 @@ class BeamngMaterialContext:
         self.glass_fallback_materials: list[str] = []
         self._materials_by_name: dict[str, Material] = {}
         self._images_by_key: dict[tuple[int, str, str], Image] = {}
+        self._alpha_cache: dict[int, bool] = {}
         self._open_zips: dict[int, zipfile.ZipFile] = {}
         self._bytes_read: int = 0
+        self._probed_sibling_vehs: set[str] = set()
 
         # Pre-build deterministic basename index per source
         self._by_basename: list[dict[str, list[str]]] = []
@@ -122,26 +129,15 @@ class BeamngMaterialContext:
             if orig_name is None:
                 return b""
             zf = self._get_zip(src_idx, src)
-            info = zf.getinfo(orig_name)
-            file_size = info.file_size
-            if file_size > _MAX_ZIP_ENTRY_BYTES:
-                raise ValueError(
-                    f"Archive entry '{info.filename}' exceeds 1 GiB uncompressed limit ({file_size} bytes)"
-                )
-            if self._bytes_read + file_size > _MAX_ZIP_TOTAL_BYTES:
-                raise ValueError(
-                    f"Archive total uncompressed size exceeds 4 GiB limit at '{info.filename}'"
-                )
-            if file_size > _ZIP_RATIO_THRESHOLD_BYTES:
-                ratio = file_size / max(info.compress_size, 1)
-                if ratio > _MAX_ZIP_RATIO:
-                    raise ValueError(
-                        f"Archive entry '{info.filename}' exceeds compression ratio limit "
-                        f"({ratio:.1f}x > {_MAX_ZIP_RATIO:.0f}x for {file_size} bytes)"
-                    )
-            data = zf.read(info)
-            if len(data) > _MAX_ZIP_ENTRY_BYTES or self._bytes_read + len(data) > _MAX_ZIP_TOTAL_BYTES:
-                raise ValueError(f"Archive entry '{info.filename}' exceeded uncompressed size limit during read")
+            data = read_zip_entry_bounded(
+                zf,
+                orig_name,
+                max_entry_bytes=_MAX_ZIP_ENTRY_BYTES,
+                max_total_bytes=_MAX_ZIP_TOTAL_BYTES,
+                bytes_read=self._bytes_read,
+                ratio_threshold_bytes=_ZIP_RATIO_THRESHOLD_BYTES,
+                max_ratio=_MAX_ZIP_RATIO,
+            )
             self._bytes_read += len(data)
             return data
 
@@ -172,17 +168,15 @@ class BeamngMaterialContext:
                 if not raw:
                     continue
                 text = raw.decode("utf-8", errors="replace")
-                parsed = parse_beamng_materials_json(text)
+                parsed, parsed_specs = parse_beamng_materials_and_specs(text, include_specs=self.pbr_mode)
                 for k, refs in parsed.items():
                     cur = merged.setdefault(k, [])
                     for r in refs:
                         if r not in cur:
                             cur.append(r)
-                if self.pbr_mode:
-                    parsed_specs = parse_beamng_material_specs(text)
-                    for k, sp in parsed_specs.items():
-                        if k not in specs:
-                            specs[k] = sp
+                for k, sp in parsed_specs.items():
+                    if k not in specs:
+                        specs[k] = sp
             except Exception as exc:
                 self.warnings.append(f"Could not parse '{norm}': {exc}")
         return merged, specs
@@ -232,20 +226,20 @@ class BeamngMaterialContext:
         """If any of ``names`` is a jbeam glowMap placeholder, return the mapped real material name."""
         if not self.glow_map:
             return None
-        for nm in names:
-            if not nm:
-                continue
-            k = nm.strip().lower()
-            candidates = [k]
-            for suffix in ("-material", "-effect", "_material"):
-                if k.endswith(suffix) and len(k) > len(suffix):
-                    candidates.append(k[: -len(suffix)])
-            for cand in candidates:
-                entry = self.glow_map.get(cand)
-                if entry is not None:
-                    if self.lights_mode == "ON":
-                        return entry.get("on") or entry.get("on_intense") or entry.get("off")
-                    return entry.get("off") or entry.get("on") or entry.get("on_intense")
+        for cand in iter_material_lookup_keys(*names):
+            entry = self.glow_map.get(cand)
+            if entry is not None:
+                order = ("on", "on_intense", "off") if self.lights_mode == "ON" else ("off", "on", "on_intense")
+                for st_key in order:
+                    raw = entry.get(st_key)
+                    if not raw:
+                        continue
+                    if isinstance(raw, str) and raw.strip().startswith("$="):
+                        val = eval_string_expr(raw, self._resolved_vars, self._resolved_components)
+                        if val:
+                            return val
+                        continue
+                    return raw
         return None
 
     def _load_paint_libraries(self) -> None:
@@ -304,7 +298,10 @@ class BeamngMaterialContext:
         return resolved
 
     def apply_material(self, ma: Material, *names: str, dae_dir: str = "") -> bool:
-        """Apply full v1.5 PBR node tree (or invisible lamp shader) if applicable."""
+        """Apply full v1.5 PBR node tree (or invisible lamp/dummy shader) if applicable."""
+        if "invis" in iter_material_lookup_keys(*names):
+            apply_beamng_invis_material(ma)
+            return True
         glow_target = self.resolve_glow_target(*names)
         if glow_target is not None:
             ma["beamng_glow_source"] = glow_target
@@ -390,13 +387,67 @@ class BeamngMaterialContext:
                 return matches[0]
         return None
 
+    def _maybe_add_sibling_vehicle_source(self, raw_ref: str) -> int | None:
+        """Lazily mount a sibling <vehicle>.zip (or folder) when raw_ref names vehicles/<other>/... (#56)."""
+        norm = _norm_path(urllib.parse.unquote(raw_ref))
+        parts = norm.split("/")
+        if len(parts) < 3 or parts[0].lower() != "vehicles":
+            return None
+        veh = parts[1].lower()
+        if not veh or veh in ("common", ".") or veh in self._probed_sibling_vehs:
+            return None
+        self._probed_sibling_vehs.add(veh)
+
+        primary = self.sources[0]
+        search_dirs: list[str] = []
+        if primary.is_zip:
+            search_dirs.append(os.path.dirname(primary.path))
+        elif primary.vehicle_root_dir:
+            search_dirs.append(primary.vehicle_root_dir)
+        else:
+            parent = os.path.dirname(primary.path)
+            if parent:
+                search_dirs.append(parent)
+
+        existing_paths = {os.path.normcase(os.path.abspath(s.path)) for s in self.sources}
+        cand_path: str | None = None
+        for sdir in search_dirs:
+            if not sdir or not os.path.isdir(sdir):
+                continue
+            zpath = os.path.join(sdir, f"{veh}.zip")
+            if os.path.isfile(zpath):
+                cand_path = zpath
+                break
+            fpath = os.path.join(sdir, veh)
+            if os.path.isdir(fpath):
+                cand_path = fpath
+                break
+        if cand_path is None or os.path.normcase(os.path.abspath(cand_path)) in existing_paths:
+            return None
+        try:
+            sib_src = load_vehicle_source(cand_path, index_dae_nodes=False)
+        except Exception:
+            return None
+
+        src_idx = len(self.sources)
+        self.sources.append(sib_src)
+        by_bn: dict[str, list[str]] = {}
+        for entry_norm in sorted(sib_src.entries.keys()):
+            if _is_ignored_entry(entry_norm):
+                continue
+            bn = entry_norm.rsplit("/", 1)[-1].lower()
+            by_bn.setdefault(bn, []).append(entry_norm)
+        self._by_basename.append(by_bn)
+        return src_idx
+
     def load_texture(self, raw_ref: str, *, dae_dir: str = "", colorspace: str = "sRGB") -> Image | None:
-        """Look up and load a texture from the vehicle source first, then common.zip."""
+        """Look up and load a texture from the vehicle source, common.zip, or a referenced sibling vehicle zip."""
         refs = alt_image_refs(raw_ref)
         if not refs:
             return None
 
-        for src_idx, src in enumerate(self.sources):
+        def _search_source(src_idx: int) -> Image | None:
+            src = self.sources[src_idx]
             for ref in refs:
                 norm_entry = self._resolve_in_source(src_idx, src, ref, dae_dir=dae_dir)
                 if norm_entry is None:
@@ -415,6 +466,16 @@ class BeamngMaterialContext:
                 if img is not None:
                     self._images_by_key[cache_key] = img
                     return img
+            return None
+
+        for src_idx in range(len(self.sources)):
+            img = _search_source(src_idx)
+            if img is not None:
+                return img
+
+        sib_idx = self._maybe_add_sibling_vehicle_source(raw_ref)
+        if sib_idx is not None:
+            return _search_source(sib_idx)
         return None
 
     def _load_source_image(
@@ -425,7 +486,13 @@ class BeamngMaterialContext:
             if not disk_path or not os.path.isfile(disk_path):
                 return None
             try:
-                img = bpy.data.images.load(disk_path, check_existing=(colorspace == "sRGB"))
+                norm_disk = os.path.normcase(os.path.abspath(disk_path))
+                for ex in bpy.data.images:
+                    ex_fp = bpy.path.abspath(ex.filepath)
+                    if ex_fp and os.path.normcase(os.path.abspath(ex_fp)) == norm_disk:
+                        if ex.colorspace_settings.name == colorspace:
+                            return ex
+                img = bpy.data.images.load(disk_path, check_existing=False)
                 if colorspace != "sRGB":
                     img.colorspace_settings.name = colorspace
                 return img

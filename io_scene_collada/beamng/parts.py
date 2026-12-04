@@ -360,13 +360,3 @@ class PartIndex:
                 self.dup_parts.append((part_name, source_file, self.parts[part_name].file))
             self.parts[part_name] = extract_part_def(part_name, part_val, source_file)
         return True
-
-    @staticmethod
-    def merged_pool(common: PartIndex | None, vehicle: PartIndex | None) -> dict[str, PartDef]:
-        """Build a merged lookup dict: common parts first, vehicle parts overwrite on clash."""
-        pool: dict[str, PartDef] = {}
-        if common is not None:
-            pool.update(common.parts)
-        if vehicle is not None:
-            pool.update(vehicle.parts)
-        return pool
