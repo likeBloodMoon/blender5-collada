@@ -29,13 +29,13 @@ Blender 5.0 removed the built-in COLLADA (`.dae`) importer and exporter. That br
 
 This extension is a full port of Blender 4.5.1's Collada I/O to Python, with the same `wm.collada_import` / `wm.collada_export` operators and options, so old scripts keep working. It also fixes bugs from the original and writes `.dae` files about half the size. For BeamNG.drive it reads and writes `.cdae` and can import a whole vehicle config straight from the game's zips.
 
-| | Blender 4.5.1 built-in | **This add-on (1.5.5)** |
+| | Blender 4.5.1 built-in | **This add-on (1.6.0)** |
 | --- | :---: | :---: |
 | Works in Blender 5.0 / 5.1 / 5.2 / 5.3 | ✗ | ✓ |
 | Same operators and options as 4.5.1 | ✓ | ✓ |
-| `.dae` file size (2M-triangle mesh) | 517 MB | **259 MB** |
-| Export time (2M-triangle mesh) | 7.8 s | **7.0 s** |
-| Import time (5,000 objects) | 8.0 s | **~5 s** |
+| `.dae` file size (2M-triangle mesh) | 274 MB | **130 MB** |
+| Export time (2M-triangle mesh, pure Python) | 3.2 s | 4.8 s |
+| Import time (5,000 objects) | 6.1 s | **3.4 s** |
 | Keeps custom normals through triangulation | ✗ | ✓ |
 | Keep Quads (triangulate only n-gons) | ✗ | ✓ |
 | BeamNG `.cdae` import and export | ✗ | ✓ |
@@ -43,13 +43,13 @@ This extension is a full port of Blender 4.5.1's Collada I/O to Python, with the
 
 ## Install
 
-1. Download `collada_io-1.5.8.zip` from [Releases](https://github.com/likeBloodMoon/blender5-collada/releases/latest) (pure Python — works on Windows, Linux, and macOS).
+1. Download `collada_io-1.6.0.zip` from [Releases](https://github.com/likeBloodMoon/blender5-collada/releases/latest) (pure Python — works on Windows, Linux, and macOS).
 2. Drag the `.zip` into Blender, or go to **Edit → Preferences → Get Extensions → ⌄ → Install from Disk…**
 3. **Restart Blender after updating.** Blender keeps the old add-on code loaded until it restarts.
 
 ```bash
 # or from the command line
-blender --command extension install-file -r user_default -e collada_io-1.5.8.zip
+blender --command extension install-file -r user_default -e collada_io-1.6.0.zip
 ```
 
 Every release has a `SHA256SUMS.txt` to verify the download.
@@ -108,21 +108,24 @@ Every release has a `SHA256SUMS.txt` to verify the download.
 
 ## Benchmarks and tests
 
-Measured on 26 Nov 2026: add-on 1.5.4/1.5.5 on Blender 5.3.0 against Blender 4.5.1's built-in Collada, Linux x64 on a 2-core VM, native helper on. Ranges are repeated runs; your machine will differ.
+Measured on 29 Nov 2026: add-on **1.6.0 (pure Python)** on Blender 5.3.0 against Blender 4.5.1 LTS's built-in C++ Collada, Windows x64. Your machine will differ.
 
 ### Speed and file size
 
-| Test | This add-on | Blender 4.5.1 |
+| Test | This add-on (1.6.0) | Blender 4.5.1 C++ |
 | --- | :---: | :---: |
-| Export, 1M-triangle mesh | 3.4-4.0 s | 3.6 s |
-| Import, 1M-triangle mesh | 4.0-4.6 s | 3.5 s |
-| Export, 2M-triangle mesh | **7.0 s** | 7.8 s |
-| `.dae` size, 2M-triangle mesh | **259 MB** | 517 MB |
-| Export, skinned 100k triangles with 64 bones | 0.6-0.8 s | |
-| Export, 5,000 separate objects | 1.7-2.0 s | 0.8 s |
-| Import, 5,000 separate objects | **~5 s** | 8.0 s |
+| Export, 1M-triangle grid | 2.3 s | 1.5 s |
+| Import, 1M-triangle grid | 5.0 s | 2.7 s |
+| `.dae` size, 1M-triangle grid | **64 MB** | 134 MB |
+| Export, 2M-triangle grid | 4.7 s | 3.1 s |
+| Import, 2M-triangle grid | 9.9 s | 5.1 s |
+| `.dae` size, 2M-triangle grid | **130 MB** | 274 MB |
+| Export, skinned 100k tris (64 bones) | 0.5 s | 0.2 s |
+| Import, skinned 100k tris (64 bones) | 0.6 s | 0.3 s |
+| Export, 5,000 separate objects | 1.6 s | 0.4 s |
+| Import, 5,000 separate objects | **3.7 s** | 5.7 s |
 
-Files are about half the size because repeated UVs and colors are written once instead of once per corner. Exporting a large mesh takes about as long as with the C++ original. Importing one is a little slower, and so is exporting thousands of small objects; both are on the roadmap.
+Files are about half the size because repeated UVs and colors are written once instead of once per corner. Even in 100% pure Python (no compiled binaries), streaming XML writes and vectorized NumPy formatting keep large-mesh export within ~1.5× of Blender 4.5.1's C++ exporter, and importing thousands of separate objects is faster than 4.5.1.
 
 Exporting thousands of separate objects got a lot faster in 1.5.4:
 
@@ -225,9 +228,9 @@ Textures come from every `*.materials.json` in the car's zip and in `common.zip`
 
 | Version | Focus |
 | --- | --- |
-| 1.6 to 2.0 | JBeam-aware vehicles: parts placed where the game puts them (wheels, steering wheels, props), BeamNG Check pre-export linter, material export |
+| 1.7 to 2.0 | JBeam-aware placement (wheels, steering wheels, props), v1.5 material JSON export, Roles-style static-prop export |
 
-The full plan is in [ROADMAP.md](ROADMAP.md).
+The full plan is in [ROADMAP.md](ROADMAP.md). For common BeamNG/Blender issues see [`docs/troubleshooting.md`](docs/troubleshooting.md), and for full speed/accuracy numbers see [`docs/benchmarks.md`](docs/benchmarks.md).
 
 ## Building from source
 

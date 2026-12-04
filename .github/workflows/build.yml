@@ -111,6 +111,9 @@ jobs:
           python3 tests/test_include_all_actions.py
           python3 tests/test_geonodes_instances.py
           python3 tests/test_v158_fixes.py
+          python3 tests/test_v160_perf_codecs.py
+          python3 tests/test_v160_audit_fixes.py
+          python3 tests/test_v160_features.py
           python3 tests/test_beamng_parse.py
           python3 tests/test_beamng_resolve.py
           python3 tests/test_beamng_materials_51.py

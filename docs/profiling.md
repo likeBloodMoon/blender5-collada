@@ -1,6 +1,6 @@
 # Profiling Pass (v1.5.7)
 
-Measured with Python `cProfile` (sorted by cumulative time) on **Blender 5.3.0** (Windows x64, pure-Python build without native `fastfmt`).
+Measured with Python `cProfile` (sorted by cumulative time) on **Blender 5.3.0** (Windows x64, pure Python). Baseline before the v1.6.0 pure-Python streaming, vectorized NumPy formatting, and `lenient_json` C fast-path optimizations.
 
 ---
 
@@ -19,7 +19,7 @@ Measured with Python `cProfile` (sorted by cumulative time) on **Blender 5.3.0**
 | 0.753 s | 0.753 s | 7 | Blender `bpy_prop_collection.foreach_get` |
 | 0.319 s | 0.057 s | 2 | `exporter/geometry.py:_dedup_float_rows` (`np.unique`: 0.229 s) |
 
-**Takeaway:** Pure-Python float/int formatting (`2.70 s`, 65% of total) is the primary bottleneck on dense meshes — which is why the optional C++ `fastfmt` accelerator targets `fmt_f32_array` / `fmt_int_array`. Outside formatting, `foreach_get` (`0.75 s`) and `_dedup_float_rows` (`0.32 s`) dominate.
+**Takeaway:** Pure-Python float/int formatting (`2.70 s`, 65% of total) and final `str.join` assembly were the primary bottlenecks on dense meshes — addressed in v1.6.0 via streaming file writes, vectorized NumPy integer formatting, and chunked C float formatting (cutting 1M-tri export from `4.18 s` to `2.31 s`). Outside formatting, `foreach_get` (`0.75 s`) and `_dedup_float_rows` (`0.32 s`) dominate.
 
 ### Import (`4.73 s`)
 
