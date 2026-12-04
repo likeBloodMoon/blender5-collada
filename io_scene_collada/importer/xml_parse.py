@@ -97,30 +97,55 @@ def _find_children(elem: ET.Element, name: str) -> list[ET.Element]:
 _LEGACY_NONFINITE_RE = re.compile(r"[+-]?\d+\.#(?:QNAN|SNAN|IND|INF)\d*", re.IGNORECASE)
 
 
-def _fromstring_f32_strict(text: str):
-    """Parse whitespace-separated float32 values without relying on NumPy DeprecationWarning."""
+def _count_tokens_fast(st: str) -> int:
+    """Count whitespace-separated tokens without allocating millions of Python strings."""
+    if "\n" not in st and "\t" not in st and "\r" not in st and "  " not in st:
+        return st.count(" ") + 1
+    n = len(st)
+    if n <= 1_048_576:
+        return len(st.split())
+    total = 0
+    pos = 0
+    step = 1_048_576
+    while pos < n:
+        end = min(pos + step, n)
+        while end < n and not st[end].isspace():
+            end += 1
+        total += len(st[pos:end].split())
+        pos = end
+    return total
 
-    toks = text.split()
-    if not toks:
+
+def _last_token(st: str) -> str:
+    """Extract the last whitespace-separated token of a stripped non-empty string."""
+    idx = max(st.rfind(" "), st.rfind("\n"), st.rfind("\t"), st.rfind("\r"))
+    return st[idx + 1 :] if idx >= 0 else st
+
+
+def _fromstring_f32_strict(text: str):
+    """Parse whitespace-separated float32 values without allocating a giant token list."""
+
+    st = text.strip()
+    if not st:
         return np.empty(0, dtype=np.float32)
-    # Validate last token explicitly: NumPy 1.26's fromstring stops mid-token on trailing
-    # garbage (e.g. "1.0 2.0 3.0x" or "1.0 2.0 1.#QNAN") while still returning len(toks) items.
-    float(toks[-1])
-    arr = np.fromstring(text, sep=" ", dtype=np.float32)
-    if len(arr) != len(toks):
+    # Validate last token explicitly: NumPy's fromstring can stop mid-token on trailing
+    # garbage (e.g. "1.0 2.0 3.0x" or "1.0 2.0 1.#QNAN") while still returning expected count.
+    float(_last_token(st))
+    arr = np.fromstring(st, sep=" ", dtype=np.float32)
+    if len(arr) != _count_tokens_fast(st):
         raise ValueError("Unmatched data in float array")
     return arr
 
 
 def _fromstring_i32_strict(text: str):
-    """Parse whitespace-separated int32 values without relying on NumPy DeprecationWarning."""
+    """Parse whitespace-separated int32 values without allocating a giant token list."""
 
-    toks = text.split()
-    if not toks:
+    st = text.strip()
+    if not st:
         return np.empty(0, dtype=np.int32)
-    int(toks[-1])
-    arr = np.fromstring(text, sep=" ", dtype=np.int32)
-    if len(arr) != len(toks):
+    int(_last_token(st))
+    arr = np.fromstring(st, sep=" ", dtype=np.int32)
+    if len(arr) != _count_tokens_fast(st):
         raise ValueError("Unmatched data in integer array")
     return arr
 
