@@ -11,7 +11,7 @@ Collada (`.dae`) import and export for Blender 5.0 and later, ported from Blende
 [![Downloads](https://img.shields.io/github/downloads/likeBloodMoon/blender5-collada/total?color=informational)](https://github.com/likeBloodMoon/blender5-collada/releases)
 [![Blender 5.0+](https://img.shields.io/badge/Blender-5.0%2B-orange.svg)](https://www.blender.org)
 [![License: GPL v3+](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
-
+[![Featured on BlenderNation](https://img.shields.io/badge/Featured%20on-BlenderNation-E87D0D.svg)](https://www.blendernation.com/2026/12/03/collada-dae-import-and-export-for-blender-5-with-beamng-drive-vehicle-support/)
 
 https://github.com/user-attachments/assets/49f6d55f-81a5-47ed-aedf-721308c2df74
 
