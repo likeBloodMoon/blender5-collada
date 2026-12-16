@@ -83,6 +83,10 @@ def _set_collection_excluded(context, coll, exclude: bool = True) -> None:
 
 _PLACEMENT_LIMIT = 1.0e6  # metres / degrees / scale factor; anything beyond is a broken JBeam value
 
+# Prop rest-pose placement is 1.8 scope (ROADMAP.md); keep disabled for 1.7 so props stay at their
+# .dae position under "Needs placement" instead of stacking in-place-modelled props on idRef.
+PLACE_PROPS = False
+
 
 def _placement_problem(rm: ResolvedMesh) -> str:
     """Return a short description when a flexbody's pos/rot/scale cannot be used (NaN, inf, absurdly large)."""
@@ -928,7 +932,7 @@ def execute_beamng_import(
         if rm and (rm.needs_placement or rm.evaluated_modifiers or rm.modifiers):
             mods_payload = rm.evaluated_modifiers or rm.modifiers
             ob["beamng_modifiers"] = json.dumps(mods_payload, sort_keys=True)
-        if rm and rm.has_placement_transform and rm.kind in ("flex", "prop"):
+        if rm and rm.has_placement_transform and (rm.kind == "flex" or (PLACE_PROPS and rm.kind == "prop")):
             ob["beamng_placed"] = True
 
     def _place_resolved_instances(
@@ -951,7 +955,12 @@ def execute_beamng_import(
         is_multi = len(instances) > 1
         created_dups: list = []
         for inst_idx, rm in enumerate(instances):
-            is_placed_prop = rm.kind == "prop" and rm.has_placement_transform and rm.prop_rot_mat3 is not None
+            is_placed_prop = (
+                PLACE_PROPS
+                and rm.kind == "prop"
+                and rm.has_placement_transform
+                and rm.prop_rot_mat3 is not None
+            )
             if rm.is_alternative:
                 dst_coll = _get_alternatives_coll()
             elif rm.kind == "prop" and not is_placed_prop:
@@ -2029,13 +2038,20 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
         part_mesh_insts: dict[str, list[ResolvedMesh]] = {}
         warnings: list[str] = []
         errors: list[str] = []
+        if segs and not base_nt_opts and not parent_part_name:
+            warnings.append(
+                "No parent collection given: slot offsets from parent parts were not applied, "
+                "the part may be misplaced."
+            )
         for mref in part.meshes:
             if not mref.mesh:
                 continue
             if isinstance(mref.modifiers, dict) and "disable" in mref.modifiers:
                 if eval_bool_expr(mref.modifiers.get("disable"), part_vars, part_components):
                     continue
-            eval_mods = _evaluate_modifiers(mref.modifiers, part_vars, part_components, warnings)
+            eval_mods = _evaluate_modifiers(
+                mref.modifiers, part_vars, part_components, warnings, mesh_name=mref.mesh, part_name=part.name
+            )
             merged_nt = _merge_node_transform_opts(base_nt_opts, mref.modifiers) if mref.modifiers else base_nt_opts
             m_rots, m_offs, m_moves, _ign = _eval_node_transform_opts(
                 merged_nt, part_vars, part_components, warnings
@@ -2070,6 +2086,9 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
                 mref.modifiers.get("materialOverride") if isinstance(mref.modifiers, dict) else None,
                 part_vars,
                 part_components,
+                warnings,
+                mesh_name=mref.mesh,
+                part_name=part.name,
             )
             raw_grps = mref.raw_row.get("[group]:") if isinstance(mref.raw_row, dict) else None
             m_groups = _eval_group_names(raw_grps, part_vars, part_components)

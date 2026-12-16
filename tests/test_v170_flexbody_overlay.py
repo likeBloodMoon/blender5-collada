@@ -343,11 +343,23 @@ dae_txt = open(out_dae, encoding="utf-8").read()
 assert "disc_brake_FR" in dae_txt and "disc_brake_FL" in dae_txt, "Overridden materials missing in exported .dae!"
 print("  PASS 5_materialOverride_linked_duplicates_and_dae_export")
 
-# 3e. Prop with valid idRef/idX/idY is now placed cleanly into its part collection (not Needs placement)
+# 3e. Prop placement (gated by picker.PLACE_PROPS; 1.8 scope)
+from io_scene_collada.beamng import picker as _beamng_picker
+
 ob_steer = bpy.data.objects.get("common_steer")
-assert ob_steer is not None and ob_steer.get("beamng_placed") is True, "Expected steering prop to be placed"
-assert not any(c.name == "Needs placement" for c in ob_steer.users_collection), ob_steer.users_collection
-print("  PASS 6_prop_placed_into_part_collection")
+assert ob_steer is not None, "Expected steering prop to be imported"
+# Prop rest-pose placement is 1.8 scope; these values are the current output, not yet verified against the game.
+if _beamng_picker.PLACE_PROPS:
+    assert ob_steer.get("beamng_placed") is True, "Expected steering prop to be placed"
+    assert not any(c.name == "Needs placement" for c in ob_steer.users_collection), ob_steer.users_collection
+    print("  PASS 6_prop_placed_into_part_collection")
+else:
+    assert not ob_steer.get("beamng_placed"), "Prop must not be tagged placed when PLACE_PROPS is False"
+    root_c17 = next(c for c in bpy.data.collections if c.get("beamng_vehicle") == "car17")
+    np_c17 = next((c for c in root_c17.children if c.name == "Needs placement"), None)
+    assert np_c17 is not None and ob_steer in list(np_c17.all_objects), (np_c17, ob_steer.users_collection)
+    assert ob_steer.matrix_world.translation.length < 1e-5, ob_steer.matrix_world.translation
+    print("  PASS 6_prop_stays_in_needs_placement")
 
 # 3f. JBeam node debug overlay data + toggle lifecycle
 root_coll = next(c for c in bpy.data.collections if c.get("beamng_vehicle") == "car17")

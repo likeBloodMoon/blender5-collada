@@ -480,13 +480,35 @@ def _parse_material_overrides(
     raw: Any,
     vars_dict: dict[str, Any] | None = None,
     components_dict: dict[str, Any] | None = None,
+    warnings: list[str] | None = None,
+    *,
+    mesh_name: str = "",
+    part_name: str = "",
 ) -> tuple[tuple[str, str], ...]:
     """Parse BeamNG ``materialOverride`` (list of ``[src_mat, dst_mat]`` pairs), evaluating $= / $var."""
-    if not isinstance(raw, list) or not raw:
+    if raw is None or raw == "":
+        return ()
+    target_label = f"Flexbody '{mesh_name}' in part '{part_name}'" if (mesh_name or part_name) else "Flexbody"
+    if not isinstance(raw, list):
+        if warnings is not None:
+            warnings.append(
+                f"{target_label} has invalid materialOverride "
+                f"(expected list of [source, target] pairs, got {type(raw).__name__})"
+            )
+        return ()
+    if not raw:
+        return ()
+    if len(raw) == 2 and isinstance(raw[0], str) and isinstance(raw[1], str):
+        if warnings is not None:
+            warnings.append(
+                f"{target_label} has invalid materialOverride: flat pair {raw!r} "
+                "must be a list of [source, target] string pairs"
+            )
         return ()
     vdict = vars_dict or {}
     cdict = components_dict or {}
     pairs: list[tuple[str, str]] = []
+    warned_bad_entry = False
     for item in raw:
         if (
             isinstance(item, (list, tuple))
@@ -498,6 +520,12 @@ def _parse_material_overrides(
             dst = resolve_jbeam_string(item[1], vdict, cdict)
             if src and dst and not src.startswith("$") and not dst.startswith("$"):
                 pairs.append((src, dst))
+        elif warnings is not None and not warned_bad_entry:
+            warnings.append(
+                f"{target_label} has invalid materialOverride entry {item!r} "
+                "(expected [source, target] string pair)"
+            )
+            warned_bad_entry = True
     return tuple(pairs)
 
 
@@ -846,26 +874,42 @@ def _evaluate_modifiers(
     vars_dict: dict[str, Any],
     components_dict: dict[str, Any],
     warnings: list[str],
+    *,
+    mesh_name: str = "",
+    part_name: str = "",
 ) -> dict[str, Any]:
     """Evaluate $= / $. / $var placeholders in flexbody/prop modifiers (pos/rot/scale, breakGroup, name, etc.)."""
     if not mods:
         return {}
     out: dict[str, Any] = {}
+    target_label = f"Flexbody '{mesh_name}' in part '{part_name}'" if (mesh_name or part_name) else "Flexbody"
     defaults = {
         "pos": {"x": 0.0, "y": 0.0, "z": 0.0},
         "rot": {"x": 0.0, "y": 0.0, "z": 0.0},
         "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
     }
     for key, val in mods.items():
-        if key in defaults and isinstance(val, dict):
-            ev_vec: dict[str, float] = {}
-            for axis, default_f in defaults[key].items():
-                raw_comp = val.get(axis, default_f)
-                num, warn = eval_modifier_expr(raw_comp, vars_dict, components_dict)
-                if warn:
-                    warnings.append(warn)
-                ev_vec[axis] = default_f if num is None else num
-            out[key] = ev_vec
+        if key in defaults:
+            if isinstance(val, dict):
+                ev_vec: dict[str, float] = {}
+                for axis, default_f in defaults[key].items():
+                    raw_comp = val.get(axis, default_f)
+                    num, warn = eval_modifier_expr(raw_comp, vars_dict, components_dict)
+                    if warn:
+                        warnings.append(warn)
+                    ev_vec[axis] = default_f if num is None else num
+                if key == "scale" and any(math.isfinite(v) and v == 0.0 for v in ev_vec.values()):
+                    warnings.append(
+                        f"{target_label} has zero scale component "
+                        f"({ev_vec['x']}, {ev_vec['y']}, {ev_vec['z']})"
+                    )
+                out[key] = ev_vec
+            else:
+                if val is not None and val != "":
+                    warnings.append(
+                        f"{target_label} has invalid {key} (expected dict, got {type(val).__name__})"
+                    )
+                out[key] = val
         elif key != "disable" and isinstance(val, str) and val.strip().startswith("$"):
             ev_s = resolve_jbeam_string(val, vars_dict, components_dict)
             out[key] = ev_s if ev_s is not None else val
@@ -1192,7 +1236,9 @@ def resolve_config(
                 if mref.kind == "flex" and p_flex_mods
                 else mref.modifiers
             )
-            eval_mods = _evaluate_modifiers(eff_mods, part_vars, components, result.warnings)
+            eval_mods = _evaluate_modifiers(
+                eff_mods, part_vars, components, result.warnings, mesh_name=mref.mesh, part_name=part.name
+            )
             merged_m = _merge_node_transform_opts(p_nt_opts, eff_mods) if eff_mods else p_nt_opts
             m_rots, m_offs, m_moves, ignore_off = _eval_node_transform_opts(
                 merged_m, part_vars, components, result.warnings
@@ -1259,7 +1305,14 @@ def resolve_config(
                 has_xform = False
 
             mat_overrides = (
-                _parse_material_overrides(eff_mods.get("materialOverride"), part_vars, components)
+                _parse_material_overrides(
+                    eff_mods.get("materialOverride"),
+                    part_vars,
+                    components,
+                    result.warnings,
+                    mesh_name=mref.mesh,
+                    part_name=part.name,
+                )
                 if isinstance(eff_mods, dict)
                 else ()
             )

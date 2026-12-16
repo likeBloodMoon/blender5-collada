@@ -649,25 +649,39 @@ ok_p, _sp, _wp, errs_p = execute_beamng_import(
 assert ok_p and not errs_p, errs_p
 bpy.context.view_layer.update()
 
-# 1. Engine fan shifted back by +1.13m (nodeMove) into engine bay, preserving 0.01 cm unit scale
-fan_ob = bpy.data.objects["test_engine_fan"]
-assert fan_ob.get("beamng_placed") is True
-fan_loc = fan_ob.matrix_world.translation
-assert abs(fan_loc.x - 0.0) < 0.01 and abs(fan_loc.y - (-2.59)) < 0.01 and abs(fan_loc.z - 1.11) < 0.01, fan_loc
-assert all(abs(s - 0.01) < 1e-4 for s in fan_ob.matrix_world.to_scale()), fan_ob.matrix_world.to_scale()
-assert not any(c.name == "Needs placement" for c in fan_ob.users_collection)
+from io_scene_collada.beamng import picker
 
-# 2. Global-translated sunvisor placed at exact global coords
+fan_ob = bpy.data.objects["test_engine_fan"]
 vis_ob = bpy.data.objects["test_sunvisor"]
-assert vis_ob.get("beamng_placed") is True
-vis_loc = vis_ob.matrix_world.translation
-assert abs(vis_loc.x - 0.66) < 0.01 and abs(vis_loc.y - (-1.8)) < 0.01 and abs(vis_loc.z - 2.55) < 0.01, vis_loc
+root_pf = next(c for c in bpy.data.collections if c.get("beamng_vehicle"))
+np_pf = next((c for c in root_pf.children if c.name == "Needs placement"), None)
+# Prop rest-pose placement is 1.8 scope; these values are the current output, not yet verified against the game.
+if picker.PLACE_PROPS:
+    # 1. Engine fan shifted back by +1.13m (nodeMove) into engine bay, preserving 0.01 cm unit scale
+    assert fan_ob.get("beamng_placed") is True
+    fan_loc = fan_ob.matrix_world.translation
+    assert abs(fan_loc.x - 0.0) < 0.01 and abs(fan_loc.y - (-2.59)) < 0.01 and abs(fan_loc.z - 1.11) < 0.01, fan_loc
+    assert all(abs(s - 0.01) < 1e-4 for s in fan_ob.matrix_world.to_scale()), fan_ob.matrix_world.to_scale()
+    assert not any(c.name == "Needs placement" for c in fan_ob.users_collection)
+
+    # 2. Global-translated sunvisor placed at exact global coords
+    assert vis_ob.get("beamng_placed") is True
+    vis_loc = vis_ob.matrix_world.translation
+    assert abs(vis_loc.x - 0.66) < 0.01 and abs(vis_loc.y - (-1.8)) < 0.01 and abs(vis_loc.z - 2.55) < 0.01, vis_loc
+else:
+    assert not fan_ob.get("beamng_placed")
+    fan_loc = fan_ob.matrix_world.translation
+    assert abs(fan_loc.x - 0.0) < 0.01 and abs(fan_loc.y - (-3.68)) < 0.01 and abs(fan_loc.z - 1.18) < 0.01, fan_loc
+    assert np_pf is not None and fan_ob in list(np_pf.all_objects)
+
+    assert not vis_ob.get("beamng_placed")
+    vis_loc = vis_ob.matrix_world.translation
+    assert abs(vis_loc.x - 0.0) < 0.01 and abs(vis_loc.y - 0.0) < 0.01 and abs(vis_loc.z - 0.0) < 0.01, vis_loc
+    assert np_pf is not None and vis_ob in list(np_pf.all_objects)
 
 # 3. Prop with missing ref nodes falls back cleanly to Needs placement
 orp_ob = bpy.data.objects["test_orphan_prop"]
 assert not orp_ob.get("beamng_placed")
-root_pf = next(c for c in bpy.data.collections if c.get("beamng_vehicle"))
-np_pf = next((c for c in root_pf.children if c.name == "Needs placement"), None)
 assert np_pf is not None and orp_ob in list(np_pf.all_objects)
 
 # 4. Wigwag flexbody with non-zero .dae node translation lands at (-0.130, -1.748, 2.561) and snaps back to Origin cleanly!
