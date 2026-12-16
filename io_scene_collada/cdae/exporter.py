@@ -621,7 +621,14 @@ class CdaeExporter:
                 if should_remove:
                     temp_meshes.append(me_copy)
                 exp_name = cdae_export_names[ni]
-                slot_mats = [s.material for s in ob.material_slots] if len(ob.material_slots) > 0 else None
+                # Object-linked slots override the mesh material in that slot. The evaluated mesh can
+                # carry more slots than the object (Geometry Nodes instances), so start from its list.
+                slot_mats = None
+                if any(s.link == "OBJECT" for s in ob.material_slots):
+                    slot_mats = list(me_copy.materials)
+                    for si, s in enumerate(ob.material_slots):
+                        if s.link == "OBJECT" and si < len(slot_mats):
+                            slot_mats[si] = s.material
                 mdata = _build_gpu_mesh_data(
                     me_copy,
                     node_scales[ni],

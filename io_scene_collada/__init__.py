@@ -1294,6 +1294,12 @@ def _sync_preferences(prefs) -> None:
     set_default_report_limit(0 if prefs.warnings_limit == "ALL" else 5)
 
 
+def _on_preferences_update(self, _context) -> None:
+    # A named function, not a lambda: with postponed annotations Blender evaluates the property
+    # definition from a string, and a lambda created there cannot see this module's globals.
+    _sync_preferences(self)
+
+
 def get_addon_preferences(context=None):
     """Return this extension's AddonPreferences instance, or None when running unregistered."""
     ctx = context or bpy.context
@@ -1328,7 +1334,7 @@ class ColladaAddonPreferences(bpy.types.AddonPreferences):
         description="Optional BeamNG.drive install or content/vehicles folder used to find common.zip automatically",
         subtype="DIR_PATH",
         default="",
-        update=lambda self, _ctx: _sync_preferences(self),
+        update=_on_preferences_update,
     )
     default_keep_normals: BoolProperty(
         name="Keep Normals",
@@ -1367,7 +1373,7 @@ class ColladaAddonPreferences(bpy.types.AddonPreferences):
             ("ALL", "Show All", "Show every warning individually"),
         ),
         default="5",
-        update=lambda self, _ctx: _sync_preferences(self),
+        update=_on_preferences_update,
     )
     run_beamng_check_before_export: BoolProperty(
         name="Run BeamNG Check Before Export",

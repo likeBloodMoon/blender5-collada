@@ -509,7 +509,12 @@ def _eval_group_names(
     """Evaluate any $., $=, or $var placeholders inside node, wheel, or flexbody group lists."""
     if not raw_groups:
         return ()
-    items = (raw_groups,) if isinstance(raw_groups, str) else raw_groups
+    if isinstance(raw_groups, str):
+        items: Any = (raw_groups,)
+    elif isinstance(raw_groups, (list, tuple)):
+        items = raw_groups
+    else:  # a number, bool or dict where a group list belongs: malformed JBeam, treat as "no groups"
+        return ()
     out: list[str] = []
     for g in items:
         if not isinstance(g, str) or not g.strip():

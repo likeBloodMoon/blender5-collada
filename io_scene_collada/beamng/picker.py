@@ -81,12 +81,35 @@ def _set_collection_excluded(context, coll, exclude: bool = True) -> None:
         lc.exclude = exclude
 
 
-def _build_flexbody_matrix(rm: ResolvedMesh) -> Matrix:
+_PLACEMENT_LIMIT = 1.0e6  # metres / degrees / scale factor; anything beyond is a broken JBeam value
+
+
+def _placement_problem(rm: ResolvedMesh) -> str:
+    """Return a short description when a flexbody's pos/rot/scale cannot be used (NaN, inf, absurdly large)."""
+    for label, vals in (("pos", rm.placement_pos), ("rot", rm.placement_rot_deg), ("scale", rm.placement_scale)):
+        for v in vals:
+            if not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > _PLACEMENT_LIMIT:
+                return f"{label} value {v!r}"
+    return ""
+
+
+def _build_flexbody_matrix(rm: ResolvedMesh, warnings: list[str] | None = None) -> Matrix | None:
     """Build the 4x4 BeamNG flexbody placement matrix (T · R_ZXY · S).
+
+    Returns None (and records a warning) when the JBeam values are not usable, so the mesh is
+    left at its .dae position instead of getting a NaN transform.
 
     BeamNG flexbody ``rot`` is applied Z -> X -> Y (Ry(ry) @ Rx(rx) @ Rz(rz)),
     matching Blender's ``Euler((rad(rx), rad(ry), rad(rz)), 'ZXY')``.
     """
+    problem = _placement_problem(rm)
+    if problem:
+        if warnings is not None:
+            warnings.append(
+                f"Flexbody '{rm.name}' in part '{rm.part_name}' has an invalid {problem}; "
+                "placement skipped, mesh left at its .dae position"
+            )
+        return None
     rx, ry, rz = rm.placement_rot_deg
     sx, sy, sz = rm.placement_scale
     rot_mat = Euler((math.radians(rx), math.radians(ry), math.radians(rz)), "ZXY").to_matrix().to_4x4()
@@ -937,7 +960,9 @@ def execute_beamng_import(
             else:
                 dst_coll = _get_part_collection(rm.slot_path, under_needs_placement=False)
 
-            flex_mat = _build_flexbody_matrix(rm) if (rm.kind == "flex" and rm.has_placement_transform) else None
+            flex_mat = (
+                _build_flexbody_matrix(rm, warnings) if (rm.kind == "flex" and rm.has_placement_transform) else None
+            )
             side_tag = _infer_instance_side_tag(rm, instances) if is_multi else ""
 
             for ob_idx, orig_ob in enumerate(orig_obs):
@@ -2137,7 +2162,7 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
                             is_multi_p = len(insts) > 1
                             for inst_idx, rm in enumerate(insts):
                                 flex_mat = (
-                                    _build_flexbody_matrix(rm)
+                                    _build_flexbody_matrix(rm, warnings)
                                     if (rm.kind == "flex" and rm.has_placement_transform)
                                     else None
                                 )
