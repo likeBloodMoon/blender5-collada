@@ -41,9 +41,11 @@ WORKER = r'''
 import json
 import math
 import os
+import struct
 import sys
 import types
 import zipfile
+import zlib
 
 import bpy
 from mathutils import Vector
@@ -387,6 +389,233 @@ assert len(res_expr_pos.warnings) == 0, res_expr_pos.warnings
 assert [m.name for m in res_expr_pos.meshes] == ["mesh_expr_pos"], res_expr_pos.meshes
 
 print("  PASS B8_malformed_modifier_and_materialOverride_warnings")
+
+
+# ---------------------------------------------------------------------------
+# PR #82 review fixes:
+#   (a, c) Archive image cache keyed by archive identity (same basename in
+#          different dirs don't collide; same archive reuses image; no abs paths)
+#   (b)    materialOverride resolves active skin variants before source_mat.copy()
+# ---------------------------------------------------------------------------
+def _make_png_bytes(r, g, b):
+    def _chunk(tag, payload):
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    w, h = 2, 2
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + bytes([r, g, b]) * w for _ in range(h))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _make_mat_dae(mesh_name, mat_name):
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">'
+        '<asset><up_axis>Z_UP</up_axis></asset>'
+        f'<library_effects><effect id="{mat_name}-fx"><profile_COMMON><technique sid="common">'
+        '<lambert><diffuse><color>0.5 0.5 0.5 1</color></diffuse></lambert>'
+        '</technique></profile_COMMON></effect></library_effects>'
+        f'<library_materials><material id="{mat_name}" name="{mat_name}">'
+        f'<instance_effect url="#{mat_name}-fx"/></material></library_materials>'
+        f'<library_geometries><geometry id="G_{mesh_name}" name="{mesh_name}"><mesh>'
+        f'<source id="G_{mesh_name}-p"><float_array id="G_{mesh_name}-pa" count="9">0 0 0 1 0 0 0 1 0</float_array>'
+        f'<technique_common><accessor source="#G_{mesh_name}-pa" count="3" stride="3">'
+        '<param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>'
+        '</accessor></technique_common></source>'
+        f'<source id="G_{mesh_name}-uv"><float_array id="G_{mesh_name}-uva" count="6">0 0 1 0 0 1</float_array>'
+        f'<technique_common><accessor source="#G_{mesh_name}-uva" count="3" stride="2">'
+        '<param name="S" type="float"/><param name="T" type="float"/>'
+        '</accessor></technique_common></source>'
+        f'<vertices id="G_{mesh_name}-v"><input semantic="POSITION" source="#G_{mesh_name}-p"/></vertices>'
+        f'<triangles material="{mat_name}" count="1">'
+        f'<input semantic="VERTEX" source="#G_{mesh_name}-v" offset="0"/>'
+        f'<input semantic="TEXCOORD" source="#G_{mesh_name}-uv" offset="1" set="0"/>'
+        '<p>0 0 1 1 2 2</p></triangles>'
+        '</mesh></geometry></library_geometries>'
+        f'<library_visual_scenes><visual_scene id="S"><node id="{mesh_name}" name="{mesh_name}">'
+        f'<instance_geometry url="#G_{mesh_name}"><bind_material><technique_common>'
+        f'<instance_material symbol="{mat_name}" target="#{mat_name}"/>'
+        '</technique_common></bind_material></instance_geometry>'
+        '</node></visual_scene></library_visual_scenes>'
+        '<scene><instance_visual_scene url="#S"/></scene></COLLADA>'
+    )
+
+
+def _find_tex_image(mat):
+    for nd in mat.node_tree.nodes:
+        if nd.type == "TEX_IMAGE" and nd.image is not None:
+            return nd.image
+    return None
+
+
+def _build_same_basename_zip(folder, png_bytes):
+    os.makedirs(folder, exist_ok=True)
+    zp = os.path.join(folder, "sameveh.zip")
+    mats_json = json.dumps({
+        "same_mat": {
+            "name": "same_mat",
+            "mapTo": "same_mat",
+            "version": 1.5,
+            "Stages": [{"baseColorMap": "/vehicles/sameveh/paint.png"}],
+        }
+    })
+    jbeam = json.dumps({
+        "sameveh_main": {
+            "slotType": "main",
+            "nodes": [["id", "posX", "posY", "posZ"], {"group": "g"}, ["n0", 0, 0, 0]],
+            "flexbodies": [["mesh", "[group]:", "nonFlexMaterials"], ["body_m", ["g"], []]],
+        }
+    })
+    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("vehicles/sameveh/sameveh.dae", _make_mat_dae("body_m", "same_mat"))
+        zf.writestr("vehicles/sameveh/sameveh.jbeam", jbeam)
+        zf.writestr("vehicles/sameveh/main.materials.json", mats_json)
+        zf.writestr("vehicles/sameveh/paint.png", png_bytes)
+        zf.writestr("vehicles/sameveh/base.pc", '{"format": 2, "parts": {}}')
+    return zp
+
+
+# (a) & (c): Two archives with the same basename in different folders get separate images,
+#            re-importing the same archive reuses its image, and no abs path leaks into props.
+reset()
+dir_a = os.path.join(tmpdir, "archive_dir_a")
+dir_b = os.path.join(tmpdir, "archive_dir_b")
+zip_a = _build_same_basename_zip(dir_a, _make_png_bytes(255, 0, 0))
+zip_b = _build_same_basename_zip(dir_b, _make_png_bytes(0, 0, 255))
+
+ok_a, _sa, wa, ea = execute_beamng_import(
+    bpy.context, filepath=zip_a, beamng_config="base",
+    beamng_parts_mode="CONFIG", use_common=False, beamng_materials="PBR",
+)
+assert ok_a and not ea, (ea, wa)
+ob_a = next(o for o in bpy.data.objects if o.type == "MESH")
+img_a = _find_tex_image(ob_a.material_slots[0].material)
+assert img_a is not None, "Expected packed image from archive A"
+px_a = list(img_a.pixels[:4])
+assert px_a[0] > 0.9 and px_a[2] < 0.1, f"Expected red pixels from archive A, got {px_a}"
+
+ok_b, _sb, wb, eb = execute_beamng_import(
+    bpy.context, filepath=zip_b, beamng_config="base",
+    beamng_parts_mode="CONFIG", use_common=False, beamng_materials="PBR",
+)
+assert ok_b and not eb, (eb, wb)
+ob_b = next(o for o in bpy.data.objects if o.type == "MESH" and o is not ob_a)
+img_b = _find_tex_image(ob_b.material_slots[0].material)
+assert img_b is not None and img_b is not img_a, "Same-basename archives must not share one cached image"
+px_b = list(img_b.pixels[:4])
+assert px_b[2] > 0.9 and px_b[0] < 0.1, f"Expected blue pixels from archive B, got {px_b}"
+# Archive A's image must still be red
+assert list(img_a.pixels[:4])[0] > 0.9
+
+# Importing archive A a second time MUST reuse img_a (still only 2 paint.png images total)
+n_imgs_before = len([im for im in bpy.data.images if im.filepath == "//sameveh.zip/vehicles/sameveh/paint.png"])
+assert n_imgs_before == 2, n_imgs_before
+ok_a2, _sa2, wa2, ea2 = execute_beamng_import(
+    bpy.context, filepath=zip_a, beamng_config="base",
+    beamng_parts_mode="CONFIG", use_common=False, beamng_materials="PBR",
+)
+assert ok_a2 and not ea2, (ea2, wa2)
+ob_a2 = next(o for o in bpy.data.objects if o.type == "MESH" and o not in (ob_a, ob_b))
+img_a2 = _find_tex_image(ob_a2.material_slots[0].material)
+assert img_a2 is img_a, "Re-importing the same archive must reuse its cached image"
+n_imgs_after = len([im for im in bpy.data.images if im.filepath == "//sameveh.zip/vehicles/sameveh/paint.png"])
+assert n_imgs_after == 2, n_imgs_after
+
+# (c): No absolute path appears in any custom property (or filepath) of created images
+norm_tmp = os.path.normcase(os.path.abspath(tmpdir))
+for im in (img_a, img_b):
+    aid = im.get("beamng_archive_id")
+    assert isinstance(aid, str) and len(aid) == 16, aid
+    assert im.filepath == "//sameveh.zip/vehicles/sameveh/paint.png", im.filepath
+    for k in im.keys():
+        val_s = str(im[k])
+        assert not os.path.isabs(val_s), f"Absolute path leaked in image[{k!r}]={val_s!r}"
+        assert norm_tmp not in os.path.normcase(val_s), f"Temp dir leaked in image[{k!r}]={val_s!r}"
+        assert "archive_dir_" not in val_s, f"Folder name leaked in image[{k!r}]={val_s!r}"
+print("  PASS PR82_archive_image_identity_and_no_path_leak")
+
+
+# (b): materialOverride whose destination exists only as a skin variant
+skin_zip = os.path.join(tmpdir, "skinovr.zip")
+skin_mats = json.dumps({
+    "base_mat": {
+        "name": "base_mat",
+        "mapTo": "base_mat",
+        "version": 1.5,
+        "Stages": [{"baseColorFactor": [0.2, 0.2, 0.2, 1.0]}],
+    },
+    "ovr_mat.skin.livery": {
+        "name": "ovr_mat.skin.livery",
+        "mapTo": "ovr_mat.skin.livery",
+        "version": 1.5,
+        "Stages": [{"baseColorFactor": [0.0, 0.9, 0.1, 1.0]}],
+    },
+})
+skin_jbeam = json.dumps({
+    "skinovr_main": {
+        "slotType": "main",
+        "slots": [
+            ["type", "default", "description"],
+            ["paint_design", "skinovr_skin_livery", "Paint Design"],
+        ],
+        "nodes": [["id", "posX", "posY", "posZ"], {"group": "g"}, ["n0", 0, 0, 0]],
+        "flexbodies": [
+            ["mesh", "[group]:", "nonFlexMaterials"],
+            ["panel", ["g"], [], {"materialOverride": [["base_mat", "ovr_mat"]]}],
+        ],
+    },
+    "skinovr_skin_livery": {
+        "slotType": "paint_design",
+        "globalSkin": "livery",
+    },
+})
+with zipfile.ZipFile(skin_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("vehicles/skinovr/skinovr.dae", _make_mat_dae("panel", "base_mat"))
+    zf.writestr("vehicles/skinovr/skinovr.jbeam", skin_jbeam)
+    zf.writestr("vehicles/skinovr/main.materials.json", skin_mats)
+    zf.writestr("vehicles/skinovr/with_skin.pc", '{"format": 2, "parts": {"paint_design": "skinovr_skin_livery"}}')
+    zf.writestr("vehicles/skinovr/no_skin.pc", '{"format": 2, "parts": {"paint_design": ""}}')
+
+
+def _bsdf_base_color(mat):
+    bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    return tuple(bsdf.inputs["Base Color"].default_value[:3])
+
+
+# With skin active: override resolves ovr_mat.skin.livery (green), NOT copy of base_mat (dark gray)
+reset()
+ok_sk, _ssk, wsk, esk = execute_beamng_import(
+    bpy.context, filepath=skin_zip, beamng_config="with_skin",
+    beamng_parts_mode="CONFIG", use_common=False, beamng_materials="PBR",
+)
+assert ok_sk and not esk, (esk, wsk)
+ob_sk = bpy.data.objects["panel"]
+mat_sk = ob_sk.material_slots[0].material
+assert mat_sk is not None and mat_sk.name == "ovr_mat", mat_sk
+assert mat_sk.get("beamng_active_skin_mat") == "ovr_mat.skin.livery", dict(mat_sk.items())
+col_sk = _bsdf_base_color(mat_sk)
+assert col_sk[1] > 0.7 and col_sk[0] < 0.05, f"Expected green skin-spec color, got {col_sk}"
+
+# Without active skin: ovr_mat has no spec/tex/glow/skin -> falls back to source_mat.copy() (dark gray)
+reset()
+ok_ns, _sns, wns, ens = execute_beamng_import(
+    bpy.context, filepath=skin_zip, beamng_config="no_skin",
+    beamng_parts_mode="CONFIG", use_common=False, beamng_materials="PBR",
+)
+assert ok_ns and not ens, (ens, wns)
+ob_ns = bpy.data.objects["panel"]
+mat_ns = ob_ns.material_slots[0].material
+assert mat_ns is not None and mat_ns.name == "ovr_mat", mat_ns
+assert "beamng_active_skin_mat" not in mat_ns, dict(mat_ns.items())
+col_ns = _bsdf_base_color(mat_ns)
+assert all(abs(c - 0.2) < 0.02 for c in col_ns), f"Expected dark-gray fallback copy of base_mat (0.2), got {col_ns}"
+print("  PASS PR82_override_material_skin_resolution_and_fallback")
 
 io_scene_collada.unregister()
 print("ALL v1.7 BUGTEST REGRESSION TESTS PASSED!")

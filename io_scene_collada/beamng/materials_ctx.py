@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import urllib.parse
 import uuid
@@ -36,6 +37,18 @@ _MAX_ZIP_RATIO = 100.0
 _ZIP_RATIO_THRESHOLD_BYTES = 16 * 1024 * 1024
 
 _IMPORT_TOKEN_PROP = "_beamng_import_token"
+_ARCHIVE_ID_PROP = "beamng_archive_id"
+
+
+def _archive_identity(path: str) -> str:
+    """Return a short opaque identity hash for an archive (normcase abspath + size + mtime_ns)."""
+    norm = os.path.normcase(os.path.abspath(path))
+    try:
+        st = os.stat(norm)
+        payload = f"{norm}\0{st.st_size}\0{st.st_mtime_ns}"
+    except OSError:
+        payload = norm
+    return hashlib.sha1(payload.encode("utf-8", errors="surrogateescape")).hexdigest()[:16]
 
 
 class BeamngMaterialContext:
@@ -87,6 +100,7 @@ class BeamngMaterialContext:
         self.glass_fallback_materials: list[str] = []
         self._materials_by_name: dict[str, Material] = {}
         self._images_by_key: dict[tuple[int, str, str], Image] = {}
+        self._archive_ids: dict[int, str] = {}
         self._alpha_cache: dict[int, bool] = {}
         self._open_zips: dict[int, zipfile.ZipFile] = {}
         self._bytes_read: int = 0
@@ -402,7 +416,9 @@ class BeamngMaterialContext:
             return reused
 
         glow_target = self.resolve_glow_target(dst_name)
-        lookup_names = (glow_target, dst_name) if glow_target is not None else (dst_name,)
+        skin_target = self.resolve_skin_target(dst_name) if glow_target is None else None
+        primary_target = glow_target or skin_target
+        lookup_names = (primary_target, dst_name) if primary_target is not None else (dst_name,)
         has_spec = bool(self.pbr_mode and lookup_material_spec(self.mat_specs, *lookup_names) is not None)
         tex_refs: list[str] = []
         if not has_spec:
@@ -412,7 +428,7 @@ class BeamngMaterialContext:
                     tex_refs = refs
                     break
 
-        if not has_spec and not tex_refs and glow_target is None and source_mat is not None:
+        if not has_spec and not tex_refs and glow_target is None and skin_target is None and source_mat is not None:
             ma = source_mat.copy()
             ma.name = dst_name
             self.register_material(dst_name, ma)
@@ -623,9 +639,18 @@ class BeamngMaterialContext:
                 self.warnings.append(f"Could not decode texture '{norm_entry}': {exc}")
                 return None
 
+        archive_id = self._archive_ids.get(src_idx)
+        if archive_id is None:
+            archive_id = _archive_identity(src.path)
+            self._archive_ids[src_idx] = archive_id
         target_fp = f"//{os.path.basename(src.path)}/{norm_entry}"
         for ex in bpy.data.images:
-            if ex.filepath == target_fp and ex.colorspace_settings.name == colorspace and ex.has_data:
+            if (
+                ex.filepath == target_fp
+                and ex.colorspace_settings.name == colorspace
+                and ex.has_data
+                and ex.get(_ARCHIVE_ID_PROP) == archive_id
+            ):
                 return ex
 
         try:
@@ -642,6 +667,7 @@ class BeamngMaterialContext:
         try:
             img = bpy.data.images.new(name, 8, 8)
             img.filepath = target_fp
+            img[_ARCHIVE_ID_PROP] = archive_id
             img.pack(data=data, data_len=len(data))
             img.source = "FILE"
             if colorspace != "sRGB":
