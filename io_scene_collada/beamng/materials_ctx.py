@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import urllib.parse
 import uuid
@@ -36,6 +37,18 @@ _MAX_ZIP_RATIO = 100.0
 _ZIP_RATIO_THRESHOLD_BYTES = 16 * 1024 * 1024
 
 _IMPORT_TOKEN_PROP = "_beamng_import_token"
+_ARCHIVE_ID_PROP = "beamng_archive_id"
+
+
+def _archive_identity(path: str) -> str:
+    """Return a short opaque identity hash for an archive (normcase abspath + size + mtime_ns)."""
+    norm = os.path.normcase(os.path.abspath(path))
+    try:
+        st = os.stat(norm)
+        payload = f"{norm}\0{st.st_size}\0{st.st_mtime_ns}"
+    except OSError:
+        payload = norm
+    return hashlib.sha1(payload.encode("utf-8", errors="surrogateescape")).hexdigest()[:16]
 
 
 class BeamngMaterialContext:
@@ -61,6 +74,7 @@ class BeamngMaterialContext:
         resolved_part_names: list[str] | None = None,
         resolved_vars: dict | None = None,
         resolved_components: dict | None = None,
+        active_skins: dict[str, str] | None = None,
     ) -> None:
         self.sources: list[VehicleSource] = [vehicle_src]
         if common_src is not None and common_src.path != vehicle_src.path:
@@ -72,6 +86,9 @@ class BeamngMaterialContext:
         self._resolved_part_names: list[str] = list(resolved_part_names) if resolved_part_names else []
         self._resolved_vars: dict = dict(resolved_vars) if resolved_vars else {}
         self._resolved_components: dict = dict(resolved_components) if resolved_components else {}
+        self.active_skins: dict[str, str] = {
+            k.strip(): v.strip() for k, v in (active_skins or {}).items() if isinstance(k, str) and isinstance(v, str) and v.strip()
+        }
         self.import_token: str = uuid.uuid4().hex
         self.mat_maps: dict[str, list[str]] = {}
         self.mat_specs: dict[str, BeamngMaterialSpec] = {}
@@ -83,6 +100,7 @@ class BeamngMaterialContext:
         self.glass_fallback_materials: list[str] = []
         self._materials_by_name: dict[str, Material] = {}
         self._images_by_key: dict[tuple[int, str, str], Image] = {}
+        self._archive_ids: dict[int, str] = {}
         self._alpha_cache: dict[int, bool] = {}
         self._open_zips: dict[int, zipfile.ZipFile] = {}
         self._bytes_read: int = 0
@@ -297,8 +315,35 @@ class BeamngMaterialContext:
             )
         return resolved
 
+    def resolve_skin_target(self, *names: str) -> str | None:
+        """Resolve an active BeamNG skin material key (e.g. ``covet.skin.custom`` or ``etk800_interior.skin_interior.beige``)."""
+        if not self.active_skins:
+            return None
+        base_keys = list(iter_material_lookup_keys(*names))
+        if not base_keys:
+            return None
+        # Check exact <base>.<slot>.<val> first (slot-specific skins and global .skin.<val>)
+        for s_slot, s_val in self.active_skins.items():
+            if not s_val:
+                continue
+            slot_low = s_slot.strip().lower() or "skin"
+            val_low = s_val.strip().lower()
+            for bk in base_keys:
+                cand = f"{bk}.{slot_low}.{val_low}"
+                if (self.pbr_mode and cand in self.mat_specs) or cand in self.mat_maps:
+                    return cand
+            # Fallback: strip trailing '_main' if a .dae names the base material '<veh>_main'
+            for bk in base_keys:
+                if bk.endswith("_main") and len(bk) > 5:
+                    cand = f"{bk[:-5]}.{slot_low}.{val_low}"
+                    if (self.pbr_mode and cand in self.mat_specs) or cand in self.mat_maps:
+                        return cand
+        return None
+
     def apply_material(self, ma: Material, *names: str, dae_dir: str = "") -> bool:
         """Apply full v1.5 PBR node tree (or invisible lamp/dummy shader) if applicable."""
+        if names and names[0] and not ma.get("beamng_base_material"):
+            ma["beamng_base_material"] = names[0]
         if "invis" in iter_material_lookup_keys(*names):
             apply_beamng_invis_material(ma)
             return True
@@ -308,14 +353,108 @@ class BeamngMaterialContext:
             if glow_target.strip().lower() == "invis":
                 apply_beamng_invis_material(ma)
                 return True
+        skin_target = self.resolve_skin_target(*names) if glow_target is None else None
+        if skin_target is not None:
+            ma["beamng_active_skin_mat"] = skin_target
+        elif "beamng_active_skin_mat" in ma:
+            del ma["beamng_active_skin_mat"]
         if not self.pbr_mode or not self.mat_specs:
             return False
-        lookup_names = (glow_target, *names) if glow_target is not None else names
+        primary_target = glow_target or skin_target
+        lookup_names = (primary_target, *names) if primary_target is not None else names
         spec = lookup_material_spec(self.mat_specs, *lookup_names)
         if spec is None or not spec.is_v15:
             return False
         apply_beamng_pbr_material(ma, spec, self, dae_dir=dae_dir)
         return True
+
+    def rebuild_material_in_place(self, ma: Material, *, dae_dir: str = "") -> bool:
+        """Rebuild an existing Blender material's shader graph for ``self.active_skins`` (or normal base paint)."""
+        base_name = str(ma.get("beamng_base_material") or ma.name)
+        if self.apply_material(ma, base_name, ma.name, dae_dir=dae_dir):
+            return True
+        # Base-color-only fallback if material is not v1.5 PBR
+        skin_target = self.resolve_skin_target(base_name, ma.name)
+        lookup = (skin_target, base_name, ma.name) if skin_target else (base_name, ma.name)
+        tex_refs: list[str] = []
+        for key in iter_material_lookup_keys(*lookup):
+            refs = self.mat_maps.get(key)
+            if refs:
+                tex_refs = refs
+                break
+        if not tex_refs:
+            return False
+        ma.use_nodes = True
+        nt = ma.node_tree
+        if nt is None:
+            return False
+        nt.nodes.clear()
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        out_node = nt.nodes.new("ShaderNodeOutputMaterial")
+        out_node.location = (300, 0)
+        nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
+        for ref in tex_refs:
+            ima = self.load_texture(ref, dae_dir=dae_dir, colorspace="sRGB")
+            if ima is not None:
+                tn = nt.nodes.new("ShaderNodeTexImage")
+                tn.image = ima
+                tn.location = (-320, 0)
+                nt.links.new(tn.outputs["Color"], bsdf.inputs["Base Color"])
+                return True
+        return False
+
+    def get_or_create_override_material(
+        self,
+        dst_name: str,
+        *,
+        source_mat: Material | None = None,
+        dae_dir: str = "",
+    ) -> Material:
+        """Return (or create) a replacement Blender material for jbeam ``materialOverride``."""
+        reused = self.get_reusable_material(dst_name)
+        if reused is not None:
+            return reused
+
+        glow_target = self.resolve_glow_target(dst_name)
+        skin_target = self.resolve_skin_target(dst_name) if glow_target is None else None
+        primary_target = glow_target or skin_target
+        lookup_names = (primary_target, dst_name) if primary_target is not None else (dst_name,)
+        has_spec = bool(self.pbr_mode and lookup_material_spec(self.mat_specs, *lookup_names) is not None)
+        tex_refs: list[str] = []
+        if not has_spec:
+            for key in iter_material_lookup_keys(*lookup_names):
+                refs = self.mat_maps.get(key)
+                if refs:
+                    tex_refs = refs
+                    break
+
+        if not has_spec and not tex_refs and glow_target is None and skin_target is None and source_mat is not None:
+            ma = source_mat.copy()
+            ma.name = dst_name
+            self.register_material(dst_name, ma)
+            return ma
+
+        ma = bpy.data.materials.new(name=dst_name)
+        ma.use_nodes = True
+        self.register_material(dst_name, ma)
+        if self.apply_material(ma, dst_name, dae_dir=dae_dir):
+            return ma
+
+        if tex_refs and ma.node_tree is not None:
+            bsdf = next((n for n in ma.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bsdf is not None:
+                loaded_img = None
+                for ref in tex_refs:
+                    loaded_img = self.load_texture(ref, dae_dir=dae_dir, colorspace="sRGB")
+                    if loaded_img is not None:
+                        break
+                if loaded_img is not None:
+                    tex_node = ma.node_tree.nodes.new("ShaderNodeTexImage")
+                    tex_node.image = loaded_img
+                    ma.node_tree.links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
+                else:
+                    self.record_missing_textures(tex_refs)
+        return ma
 
     def record_glass_fallback(self, mat_name: str) -> None:
         if mat_name not in self.glass_fallback_materials:
@@ -500,6 +639,20 @@ class BeamngMaterialContext:
                 self.warnings.append(f"Could not decode texture '{norm_entry}': {exc}")
                 return None
 
+        archive_id = self._archive_ids.get(src_idx)
+        if archive_id is None:
+            archive_id = _archive_identity(src.path)
+            self._archive_ids[src_idx] = archive_id
+        target_fp = f"//{os.path.basename(src.path)}/{norm_entry}"
+        for ex in bpy.data.images:
+            if (
+                ex.filepath == target_fp
+                and ex.colorspace_settings.name == colorspace
+                and ex.has_data
+                and ex.get(_ARCHIVE_ID_PROP) == archive_id
+            ):
+                return ex
+
         try:
             data = self._read_entry_bytes(src_idx, src, norm_entry)
         except Exception as exc:
@@ -513,7 +666,8 @@ class BeamngMaterialContext:
         img = None
         try:
             img = bpy.data.images.new(name, 8, 8)
-            img.filepath = f"//{os.path.basename(src.path)}/{norm_entry}"
+            img.filepath = target_fp
+            img[_ARCHIVE_ID_PROP] = archive_id
             img.pack(data=data, data_len=len(data))
             img.source = "FILE"
             if colorspace != "sRGB":

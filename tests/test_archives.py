@@ -699,7 +699,7 @@ with open(out_json, "w", encoding="utf-8") as fh:
         assert ex["c12"]["veh_picker"] is True and ex["c12"]["plain_picker"] is False, ex["c12"]
         assert ex["c12"]["ok"] and ex["c12"]["objects"] == ["CommonWheel", "MiniBody"], ex["c12"]
         assert ex["c12"]["parts"] == {"CommonWheel": "com_wheel", "MiniBody": "minicar"}, ex["c12"]
-        assert "Needs placement" in ex["c12"]["colls"], ex["c12"]
+        assert "com_wheel" in ex["c12"]["colls"] and "Needs placement" not in ex["c12"]["colls"], ex["c12"]
         print("  PASS case12_loose_vehicle_folder_with_common")
         assert ex["c13"]["stray_picker_dae"] is False and ex["c13"]["stray_picker_cdae"] is False, ex["c13"]
         print("  PASS case13_stray_pc_without_jbeam_no_picker")

@@ -434,6 +434,8 @@ class CdaeImporter:
                         apply_beamng_invis_material(ma)
                         materials.append(ma)
                         continue
+                    if mat.name and not ma.get("beamng_base_material"):
+                        ma["beamng_base_material"] = mat.name
                     glow_target = self._beamng_mat_ctx.resolve_glow_target(mat.name)
                     if glow_target is not None:
                         ma["beamng_glow_source"] = glow_target
@@ -445,7 +447,12 @@ class CdaeImporter:
                             continue
                         refs = lookup_material_color_maps(beamng_mat_maps, glow_target, mat.name)
                     else:
-                        refs = lookup_material_color_maps(beamng_mat_maps, mat.name)
+                        skin_target = self._beamng_mat_ctx.resolve_skin_target(mat.name)
+                        if skin_target is not None:
+                            ma["beamng_active_skin_mat"] = skin_target
+                            refs = lookup_material_color_maps(beamng_mat_maps, skin_target, mat.name)
+                        else:
+                            refs = lookup_material_color_maps(beamng_mat_maps, mat.name)
                 else:
                     refs = lookup_material_color_maps(beamng_mat_maps, mat.name)
                 if refs:

@@ -118,13 +118,13 @@ In this order. The module each fix lands in is in brackets.
 - [x] **One collection per part**, nested by slot. Each collection holds that part's flexbodies and props.
 - [x] Custom properties on each part collection: slot path, part name, source jbeam, and the source `.pc`. Never rely on collection names, which have a 63-character limit and get `.001` suffixes.
 - [x] **Public API for add-ons**: stable operators (`wm.collada_import`, `wm.collada_beamng_import_part`, `wm.collada_beamng_remove_part`) + collection custom properties + `API_VERSION`.
-- [ ] JBeam node debug overlay, GPU-drawn and toggleable, to check how meshes line up with the nodes.
+- [x] JBeam node debug overlay, GPU-drawn and toggleable, to check how meshes line up with the nodes.
 
 ## 1.7 — Flexbody placement
-- `pos` / `rot` / `scale`. Rotation is intrinsic Euler **Z → X → Y**.
-- Mirrored X `nodeOffset`, using the sign of `pos.x`. Flexbodies without `pos` get no mirroring, the same as in the game. Honour `ignoreNodeOffset`.
-- Meshes used more than once (left and right wheels) become **linked duplicates**. Depends on #43 being fixed so they export correctly.
-- `materialOverride`.
+- [x] `pos` / `rot` / `scale`. Rotation is intrinsic Euler **Z → X → Y**.
+- [x] Mirrored X `nodeOffset`, using the sign of `pos.x`. Flexbodies without `pos` get no mirroring, the same as in the game. Honour `ignoreNodeOffset`.
+- [x] Meshes used more than once (left and right wheels) become **linked duplicates**. Depends on #43 being fixed so they export correctly.
+- [x] `materialOverride`.
 - *Fixes wheels, tires, hubs, brakes and most body parts.*
 
 ## 1.8 — Props + materials in

@@ -64,6 +64,36 @@ def normalize_dae_metadata(data: bytes) -> bytes:
     return text.encode("utf-8")
 
 
+# Cases where #60 intentionally fixes Blender 4.5.1's reversed S·R·T decomposed
+# element order to spec-compliant T·R·S (translate, rotateZ, rotateY, rotateX, scale).
+DECOMPOSED_ORDER_FIX_CASES = frozenset({
+    "04_hierarchy_decomposed",
+    "06_anim_decomposed_sample",
+    "06_anim_curves_keys",
+})
+
+_LEGACY_SRT_RE = re.compile(
+    r'(?P<indent>[ \t]*)<scale sid="scale">[^<]*</scale>\n'
+    r'(?P<rot>'
+    r'[ \t]*<rotate sid="rotationZ">[^<]*</rotate>\n'
+    r'[ \t]*<rotate sid="rotationY">[^<]*</rotate>\n'
+    r'[ \t]*<rotate sid="rotationX">[^<]*</rotate>\n'
+    r')'
+    r'(?P<trans>[ \t]*<translate sid="location">[^<]*</translate>\n)'
+)
+
+
+def normalize_legacy_45_decomposed_order(data: bytes) -> bytes:
+    """Reorder Blender 4.5.1's buggy S·R·T blocks to T·R·S so every value still matches."""
+    text = data.decode("utf-8")
+
+    def _swap(m: re.Match) -> str:
+        scale_line = m.group(0).splitlines(True)[0]
+        return m.group("trans") + m.group("rot") + scale_line
+
+    return _LEGACY_SRT_RE.sub(_swap, text).encode("utf-8")
+
+
 def check_xml_structural_and_float_parity(b45: bytes, b53: bytes, tol: float = 1e-5) -> tuple[bool, str]:
     """Verify exact XML byte structure/whitespace/order while allowing <= 1e-5 float32 ULP rounding."""
     if b45 == b53:
@@ -587,14 +617,21 @@ def main() -> int:
 
         b45 = normalize_dae_metadata(open(dae45, "rb").read())
         b53 = normalize_dae_metadata(open(dae53, "rb").read())
+        if test_name in DECOMPOSED_ORDER_FIX_CASES:
+            b45_cmp = normalize_legacy_45_decomposed_order(b45)
+            # Confirm 5.3 actually wrote T·R·S (no legacy S·R·T blocks left)
+            assert not _LEGACY_SRT_RE.search(b53.decode("utf-8")), f"{test_name}: 5.3 still wrote legacy S·R·T order"
+        else:
+            b45_cmp = b45
 
-        ok, reason = check_xml_structural_and_float_parity(b45, b53)
+        ok, reason = check_xml_structural_and_float_parity(b45_cmp, b53)
         if ok:
-            print(f"[PASS] {test_name} ({reason}, {len(b53)} bytes)")
+            suffix = " [allowed diff: #60 T·R·S order]" if test_name in DECOMPOSED_ORDER_FIX_CASES else ""
+            print(f"[PASS] {test_name} ({reason}, {len(b53)} bytes){suffix}")
             export_pass += 1
         else:
             print(f"[DIFF] {test_name}: {reason} (4.5.1={len(b45)}B vs 5.3.0={len(b53)}B)")
-            a_lines = b45.decode("utf-8").splitlines(True)
+            a_lines = b45_cmp.decode("utf-8").splitlines(True)
             b_lines = b53.decode("utf-8").splitlines(True)
             diff = list(difflib.unified_diff(a_lines, b_lines, fromfile="4.5.1", tofile="5.3.0", n=1))
             print("".join(diff[:30]))

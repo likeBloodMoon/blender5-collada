@@ -141,6 +141,8 @@ class MaterialsMixin:
 
                 apply_beamng_invis_material(ma)
                 return
+            if mat_name and not ma.get("beamng_base_material"):
+                ma["beamng_base_material"] = mat_name
             glow_target = self._beamng_mat_ctx.resolve_glow_target(mat_name, mat_id)
             if glow_target is not None:
                 ma["beamng_glow_source"] = glow_target
@@ -151,7 +153,12 @@ class MaterialsMixin:
                     return
                 refs = lookup_material_color_maps(self._beamng_mat_maps, glow_target, mat_name, mat_id)
             else:
-                refs = lookup_material_color_maps(self._beamng_mat_maps, mat_name, mat_id)
+                skin_target = self._beamng_mat_ctx.resolve_skin_target(mat_name, mat_id)
+                if skin_target is not None:
+                    ma["beamng_active_skin_mat"] = skin_target
+                    refs = lookup_material_color_maps(self._beamng_mat_maps, skin_target, mat_name, mat_id)
+                else:
+                    refs = lookup_material_color_maps(self._beamng_mat_maps, mat_name, mat_id)
         else:
             refs = lookup_material_color_maps(self._beamng_mat_maps, mat_name, mat_id)
         if not refs:

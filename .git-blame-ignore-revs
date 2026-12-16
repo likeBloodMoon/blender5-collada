@@ -1,14 +1,14 @@
 # Pure code-move commits from the 1.5.5 importer/exporter split (no behaviour changes).
 # Use with: git config blame.ignoreRevsFile .git-blame-ignore-revs
-a4e56ff674c0ceee4c3a3568fe401e2e2f094c9b  # importer/xml_parse.py
-687571b01c7e9c7bb4bfcd43bb01ed64481c22cb  # importer/archive.py
-b9c57bb472cdcd3c68fdb94417900846d69e104a  # importer/materials.py
-54d6a5141c01ea7a01029bb9d31451e1d16a8e91  # importer/mesh.py
-d083fd9c26ba59269513cf38144f0126ebc6b6c6  # importer/rig.py
-bc87745f8acc536c7285a30160e8af7c9292a19a  # importer/animation.py
-f550d9500b4de49f206426bf704fe734f3594b9b  # importer/scene.py
-89b2def8277a7352a58156279b3b129335d0b573  # exporter/geometry.py
-0097d31dcde388a8c70d7c49101f49fccec0e2a6  # exporter/materials.py
-0ea04124c61809f005b07f650f1dc4b0d3c8afd1  # exporter/rig.py
-c9f728dadc29c1cd2a5a2cee7db56fa45f7cf94a  # exporter/animation.py
-25a152e80ce751a51da85f1e55458c548988e3ad  # exporter/scene.py
+35f07a79d68c781b6f2d38ce9b0da317062d9ba8  # importer/xml_parse.py
+f42c35d632c789209b07da764b07c220f48c346c  # importer/archive.py
+359cc7569d1785d7ccf6feb849e93fec58dcbb19  # importer/materials.py
+ba25a9945bc443ad2771e13344361d1659b98eb5  # importer/mesh.py
+6781cc30142b90b680520eb131dd85a07f75c520  # importer/rig.py
+198822fd4e3d47f9d42d12fbd2eb0cf965bd10ef  # importer/animation.py
+5e1f202447837eaeb11dbc89aa5ca818aab46bf8  # importer/scene.py
+d1171b20e972e55ed9165e5bdd6b1541cd27f393  # exporter/geometry.py
+70d2051430c1fa369a3e66f877d15a5586b2594d  # exporter/materials.py
+641889334e96007b581677b111226149334068b5  # exporter/rig.py
+54ce78e7894380ef51ee0c83d810321be26d3f08  # exporter/animation.py
+ba8380312bad4f128d58e7a7e8feb7d14118533c  # exporter/scene.py

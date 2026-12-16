@@ -7,14 +7,47 @@
 from __future__ import annotations
 
 import re
+import textwrap
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 import numpy as np
 
-_SNAKE_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+_SNAKE_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _LOD_DIGITS_ONLY_RE = re.compile(r"_[0-9]+$")
 _VALID_SPECIAL_NAMES = frozenset({"base00", "start01", "nulldetail"})
+
+
+def _is_valid_beamng_name(name: str) -> bool:
+    """Return True if ``name`` follows BeamNG lowercase snake_case + short uppercase acronyms/suffixes."""
+    if not name or not _SNAKE_NAME_RE.match(name):
+        return False
+    parts = name.split("_")
+    for i, tok in enumerate(parts):
+        if not tok:
+            continue
+        if all(c.islower() or c.isdigit() for c in tok):
+            continue
+        # Allow standard BeamNG uppercase tokens after the prefix (e.g. _FL, _R, _T, _IFS, _V8, _4WD)
+        if i > 0 and len(tok) <= 4 and all(c.isupper() or c.isdigit() for c in tok):
+            continue
+        return False
+    return True
+
+
+def _matches_saved_orig_matrix(ob, tol: float = 1e-4) -> bool:
+    """Return True when ``ob.matrix_world`` still matches its imported ``beamng_orig_matrix``."""
+    raw = ob.get("beamng_orig_matrix")
+    if raw is None or len(raw) != 16:
+        return False
+    mw = ob.matrix_world
+    for r in range(4):
+        row = mw[r]
+        base = r * 4
+        for c in range(4):
+            if abs(float(row[c]) - float(raw[base + c])) > tol:
+                return False
+    return True
 
 
 @dataclass
@@ -117,28 +150,38 @@ def run_beamng_checks(
     unexported_col_obs: list[str] = []
     dup_face_obs: list[str] = []
     many_ds_obs: list[str] = []
+    jbeam_placed_obs: list[str] = []
 
     for ob in mesh_obs:
         name = ob.name
-        low = name.lower()
+        raw_dae = ob.get("beamng_dae_name")
+        export_name = raw_dae.strip() if (isinstance(raw_dae, str) and raw_dae.strip()) else name
+        low = export_name.lower()
         me = ob.data
-        clash_names.setdefault(low, []).append(name)
+        is_jbeam_placed = bool(ob.get("beamng_placed")) and not bool(ob.get("beamng_at_origin"))
+        is_jbeam_mesh = bool(ob.get("beamng_part")) and isinstance(raw_dae, str) and raw_dae.strip() == export_name
+        if not is_jbeam_placed:
+            clash_names.setdefault(low, []).append(name)
+        else:
+            jbeam_placed_obs.append(name)
 
         # 1. Missing material (won't render in BeamNG)
         mats = [s.material for s in getattr(ob, "material_slots", ()) if s.material is not None]
         if not mats and "colmesh" not in low:
             missing_mat_obs.append(name)
 
-        # 2. Naming convention (lower snake_case)
-        if not _SNAKE_NAME_RE.match(name) and "colmesh" not in low:
+        # 2. Naming convention (lower snake_case + standard BeamNG uppercase tokens on exported name)
+        if not _is_valid_beamng_name(export_name) and "colmesh" not in low:
             bad_name_obs.append(name)
 
         # 3. Unapplied transforms (non-identity rotation or scale, any rotation mode)
-        scl = ob.scale
-        has_rot = abs(ob.matrix_basis.to_quaternion().angle) > 1e-4
-        has_scl = abs(scl[0] - 1.0) > 1e-4 or abs(scl[1] - 1.0) > 1e-4 or abs(scl[2] - 1.0) > 1e-4
-        if has_rot or has_scl:
-            unapplied_obs.append(name)
+        # Skip flexbodies at their in-game JBeam transform and untouched stock .dae node transforms
+        if not is_jbeam_placed and not _matches_saved_orig_matrix(ob):
+            scl = ob.scale
+            has_rot = abs(ob.matrix_basis.to_quaternion().angle) > 1e-4
+            has_scl = abs(scl[0] - 1.0) > 1e-4 or abs(scl[1] - 1.0) > 1e-4 or abs(scl[2] - 1.0) > 1e-4
+            if has_rot or has_scl:
+                unapplied_obs.append(name)
 
         # 4. Prop with origin at 0,0,0 while geometry sits away from origin
         is_prop = (
@@ -184,8 +227,10 @@ def run_beamng_checks(
                 collider_thin_obs.append(name)
 
         # 7. LOD suffix missing a letter before the number (e.g. body_200 instead of body_a200)
+        # Exempt JBeam-referenced stock/mod mesh names (e.g. tire_01a_16x8_29)
         if (
-            "colmesh" not in low
+            not is_jbeam_mesh
+            and "colmesh" not in low
             and low not in _VALID_SPECIAL_NAMES
             and _LOD_DIGITS_ONLY_RE.search(low)
         ):
@@ -304,6 +349,12 @@ def run_beamng_checks(
         f"{len(many_ds_obs)} mesh(es) have many double-sided faces (check material doubleSided setting)",
         many_ds_obs,
     )
+    _add(
+        "jbeam_placed_export_hint",
+        "INFO",
+        f"{len(jbeam_placed_obs)} JBeam-placed flexbody(ies) sit at in-game transform — snap to Origin before .dae export",
+        jbeam_placed_obs,
+    )
     return findings
 
 
@@ -352,6 +403,17 @@ def _register_bpy_classes():
 
         finding_index: IntProperty(default=-1)
 
+        @classmethod
+        def description(cls, context, properties):
+            idx = getattr(properties, "finding_index", -1)
+            if 0 <= idx < len(_LAST_CHECK_FINDINGS):
+                f = _LAST_CHECK_FINDINGS[idx]
+                preview = ", ".join(f.objects[:6])
+                if len(f.objects) > 6:
+                    preview += f", ... (+{len(f.objects) - 6} more)"
+                return f"{f.message}\nObjects: {preview}" if preview else f.message
+            return "Select objects flagged by a BeamNG Check finding"
+
         def execute(self, context):
             if not (0 <= self.finding_index < len(_LAST_CHECK_FINDINGS)):
                 return {"CANCELLED"}
@@ -395,12 +457,23 @@ def _register_bpy_classes():
             if not _LAST_CHECK_FINDINGS:
                 layout.label(text="No issues reported", icon="INFO")
                 return
+            region = getattr(context, "region", None)
+            ui_scale = getattr(context.preferences.view, "ui_scale", 1.0) if getattr(context, "preferences", None) else 1.0
+            avail_px = (region.width if region is not None else 260) / max(0.5, float(ui_scale))
+            wrap_chars = max(22, int((avail_px - 54) / 6.8))
             for idx, f in enumerate(_LAST_CHECK_FINDINGS):
                 icon = "CANCEL" if f.severity == "ERROR" else ("INFO" if f.severity == "INFO" else "ERROR")
                 box = layout.box()
-                r = box.row(align=True)
-                r.label(text=f.message, icon=icon)
-                op = r.operator("wm.collada_beamng_check_select", text="Select", icon="RESTRICT_SELECT_OFF")
+                col = box.column(align=True)
+                lines = textwrap.wrap(f.message, width=wrap_chars) or [f.message]
+                for li, line in enumerate(lines):
+                    col.label(text=line, icon=icon if li == 0 else "BLANK1")
+                act = box.row(align=True)
+                op = act.operator(
+                    "wm.collada_beamng_check_select",
+                    text=f"Select ({len(f.objects)})",
+                    icon="RESTRICT_SELECT_OFF",
+                )
                 op.finding_index = idx
 
     return (

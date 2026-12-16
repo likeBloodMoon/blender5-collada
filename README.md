@@ -43,13 +43,13 @@ This extension is a full port of Blender 4.5.1's Collada I/O to Python, with the
 
 ## Install
 
-1. Download `collada_io-1.6.0.zip` from [Releases](https://github.com/likeBloodMoon/blender5-collada/releases/latest) (pure Python — works on Windows, Linux, and macOS).
+1. Download `collada_io-1.7.0.zip` from [Releases](https://github.com/likeBloodMoon/blender5-collada/releases/latest) (pure Python — works on Windows, Linux, and macOS).
 2. Drag the `.zip` into Blender, or go to **Edit → Preferences → Get Extensions → ⌄ → Install from Disk…**
 3. **Restart Blender after updating.** Blender keeps the old add-on code loaded until it restarts.
 
 ```bash
 # or from the command line
-blender --command extension install-file -r user_default -e collada_io-1.6.0.zip
+blender --command extension install-file -r user_default -e collada_io-1.7.0.zip
 ```
 
 Every release has a `SHA256SUMS.txt` to verify the download.
@@ -202,7 +202,7 @@ Open a vehicle `.zip` (for example `content\vehicles\etk800.zip`) and the **Impo
 | Config + other parts hidden | everything, with unused parts in excluded collections |
 | Everything | every mesh in the archive |
 
-Textures come from every `*.materials.json` in the car's zip and in `common.zip`. In testing, the ETK800 got 17 of 17 color textures and the Covet 34 of 34. A part that still needs its jbeam position goes into a **Needs placement** collection. With **Full PBR** (1.5.6), the car also gets its factory paint, ambient occlusion, clearcoat, layered trim and see-through glass, and headlights and indicators use their real light materials.
+Textures come from every `*.materials.json` in the car's zip and in `common.zip`. In testing, the ETK800 got 17 of 17 color textures and the Covet 34 of 34. With **1.7**, flexbodies are placed in their in-game positions (`pos`/`rot`/`scale`, mirrored `nodeOffset`, `materialOverride`, and linked duplicates for repeated parts such as left/right wheels, tires, hubs, and brakes), while JBeam **props** (steering wheels, pedals, needles, shifters) still keep their `.dae` position under **Needs placement** until 1.8. With **Full PBR**, the car also gets its factory paint, ambient occlusion, clearcoat, layered trim and see-through glass, and headlights and indicators use their real light materials.
 
 <details>
 <summary><b>.cdae details and verification</b></summary>
@@ -228,7 +228,7 @@ Textures come from every `*.materials.json` in the car's zip and in `common.zip`
 
 | Version | Focus |
 | --- | --- |
-| 1.7 to 2.0 | JBeam-aware placement (wheels, steering wheels, props), v1.5 material JSON export, Roles-style static-prop export |
+| 1.8 to 2.0 | JBeam prop placement (steering wheels, gauges, needles, pedals), v1.5 material JSON export, Roles-style static-prop export |
 
 The full plan is in [ROADMAP.md](ROADMAP.md). For common BeamNG/Blender issues see [`docs/troubleshooting.md`](docs/troubleshooting.md), and for full speed/accuracy numbers see [`docs/benchmarks.md`](docs/benchmarks.md).
 

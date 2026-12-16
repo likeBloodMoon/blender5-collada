@@ -583,7 +583,12 @@ _BEAMNG_INSTALL_DIR: str = ""
 
 def set_beamng_install_dir(path: str) -> None:
     global _BEAMNG_INSTALL_DIR
-    _BEAMNG_INSTALL_DIR = path.strip() if path else ""
+    new_dir = path.strip() if path else ""
+    if new_dir != _BEAMNG_INSTALL_DIR:
+        # Cached vehicles remember whether common.zip was found; forget them so a newly set
+        # (or changed) BeamNG folder applies to the next import without restarting Blender.
+        _SOURCE_CACHE.clear()
+    _BEAMNG_INSTALL_DIR = new_dir
 
 
 def resolve_beamng_install_common(install_dir: str) -> tuple[str | None, bool]:

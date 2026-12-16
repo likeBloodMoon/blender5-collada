@@ -11,8 +11,9 @@ from typing import Any
 
 from .lenient_json import JbeamError, parse
 
-# Prop columns whose normal data values are dicts ({x, y, z}), not row-local modifier dicts
+# Prop/slot columns whose normal data values are dicts, not row-local modifier dicts
 _DICT_VALUED_COLUMNS = frozenset({
+    "description",
     "baseRotation",
     "rotation",
     "translation",
@@ -27,6 +28,17 @@ _DICT_VALUED_COLUMNS = frozenset({
     "lightColor",
     "lightAttenuation",
 })
+
+# BeamNG wheel sections that generate runtime wheel/hub/hubcap node groups
+# (matches lua/common/jbeam/sections/wheels.lua:15)
+_WHEEL_SECTIONS = (
+    "wheels",
+    "monoHubWheels",
+    "hubWheelsTSV",
+    "hubWheelsTSI",
+    "hubWheels",
+    "pressureWheels",
+)
 
 _NON_MESH_PROPS = frozenset({"SPOTLIGHT", "POINTLIGHT"})
 
@@ -52,6 +64,32 @@ class MeshRef:
 
 
 @dataclass
+class NodeDef:
+    id: str
+    x: Any
+    y: Any
+    z: Any
+    groups: tuple[str, ...] = ()
+    modifiers: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class BeamDef:
+    id1: str
+    id2: str
+    disable: Any = False
+
+
+@dataclass
+class WheelGroupDef:
+    groups: tuple[str, ...] = ()
+    hub_groups: tuple[str, ...] = ()
+    hubcap_groups: tuple[str, ...] = ()
+    num_rays: Any = None
+    disable: Any = False
+
+
+@dataclass
 class VarDef:
     name: str
     var_type: str = "range"
@@ -68,10 +106,39 @@ class PartDef:
     title: str = ""
     slots: list[SlotDef] = field(default_factory=list)
     meshes: list[MeshRef] = field(default_factory=list)
+    nodes: list[NodeDef] = field(default_factory=list)
+    beams: list[BeamDef] = field(default_factory=list)
+    wheel_groups: list[WheelGroupDef] = field(default_factory=list)
     variables: list[VarDef] = field(default_factory=list)
     components: dict[str, Any] = field(default_factory=dict)
     glow_map: dict[str, dict[str, str]] = field(default_factory=dict)
     raw_slot_type: Any = None
+    skin_name: str = ""
+    global_skin: str = ""
+    skin_type: str = ""
+    default_colors: tuple[str, str, str] = ("", "", "")
+
+    def is_skin_part(self) -> bool:
+        """Return True if this part is a BeamNG skin part (matches licenseplatesSkins.lua)."""
+        for st in self.slot_types:
+            if st == "paint_design" or "skin_" in st:
+                return True
+        return False
+
+    def skin_slot_and_value(self) -> tuple[str, str] | None:
+        """Return ``(skin_slot, skin_value)`` for skin parts (``skin_slot='skin'`` for global liveries)."""
+        if not self.is_skin_part():
+            return None
+        slot = self.skin_type.strip() if self.skin_type else ""
+        if not slot:
+            for st in self.slot_types:
+                if st == "paint_design" or "skin_" in st:
+                    slot = st
+                    break
+        if not slot or slot == "paint_design":
+            slot = "skin"
+        val = (self.skin_name or self.global_skin or "").strip()
+        return (slot, val)
 
 
 def parse_jbeam_table(
@@ -180,6 +247,24 @@ def _vec3_differs(val: Any, default_xyz: tuple[float, float, float], eps: float 
     return False
 
 
+def _is_node_transform_key(key: str) -> bool:
+    """Return True for BeamNG node transform or row-disable modifier keys."""
+    if key in ("ignoreNodeOffset", "disable"):
+        return True
+    if key.startswith(("nodeOffset", "nodeMove", "nodeRotate")):
+        return True
+    return False
+
+
+def _extract_groups_tuple(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        return (s,) if s else ()
+    if isinstance(raw, list):
+        return tuple(str(g).strip() for g in raw if isinstance(g, str) and g.strip())
+    return ()
+
+
 def has_non_identity_modifiers(mods: dict[str, Any]) -> bool:
     """Return True if effective flexbody/prop modifiers include non-identity pos/rot/scale or offsets."""
     if not mods:
@@ -190,10 +275,10 @@ def has_non_identity_modifiers(mods: dict[str, Any]) -> bool:
         return True
     if _vec3_differs(mods.get("scale"), (1.0, 1.0, 1.0)):
         return True
-    if _vec3_differs(mods.get("nodeOffset"), (0.0, 0.0, 0.0)):
-        return True
-    if _vec3_differs(mods.get("nodeMove"), (0.0, 0.0, 0.0)):
-        return True
+    for k, v in mods.items():
+        if k.startswith(("nodeOffset", "nodeMove", "nodeRotate")):
+            if _vec3_differs(v, (0.0, 0.0, 0.0)):
+                return True
     return False
 
 
@@ -287,6 +372,66 @@ def extract_part_def(part_name: str, part_data: dict[str, Any], source_file: str
                     )
                 )
 
+    nodes: list[NodeDef] = []
+    if isinstance(part_data.get("nodes"), list):
+        for row, mods in parse_jbeam_table(part_data["nodes"]):
+            nid = row.get("id")
+            if not isinstance(nid, str) or not nid:
+                continue
+            px = row.get("posX")
+            py = row.get("posY")
+            pz = row.get("posZ")
+            if px is None or py is None or pz is None:
+                continue
+            nt_mods = {k: v for k, v in mods.items() if _is_node_transform_key(k)}
+            nodes.append(
+                NodeDef(
+                    id=nid,
+                    x=px,
+                    y=py,
+                    z=pz,
+                    groups=_extract_groups_tuple(mods.get("group")),
+                    modifiers=nt_mods,
+                )
+            )
+
+    beams: list[BeamDef] = []
+    if isinstance(part_data.get("beams"), list):
+        for row, mods in parse_jbeam_table(part_data["beams"]):
+            id1 = row.get("id1:")
+            id2 = row.get("id2:")
+            if not isinstance(id1, str) or not isinstance(id2, str) or not id1 or not id2:
+                continue
+            dis = mods.get("disable", False)
+            if dis is True:
+                continue
+            beams.append(BeamDef(id1=id1, id2=id2, disable=dis))
+
+    wheel_groups: list[WheelGroupDef] = []
+    for ws in _WHEEL_SECTIONS:
+        if isinstance(part_data.get(ws), list):
+            for row, mods in parse_jbeam_table(part_data[ws]):
+                dis = mods.get("disable", False)
+                if dis is True:
+                    continue
+                g_raw = row.get("group") if row.get("group") else mods.get("group")
+                hg_raw = row.get("hubGroup") if row.get("hubGroup") else mods.get("hubGroup")
+                hcg_raw = row.get("hubcapGroup") if row.get("hubcapGroup") else mods.get("hubcapGroup")
+                g_tup = _extract_groups_tuple(g_raw)
+                hg_tup = _extract_groups_tuple(hg_raw)
+                hcg_tup = _extract_groups_tuple(hcg_raw)
+                if g_tup or hg_tup or hcg_tup:
+                    nr = row.get("numRays") if "numRays" in row else mods.get("numRays")
+                    wheel_groups.append(
+                        WheelGroupDef(
+                            groups=g_tup,
+                            hub_groups=hg_tup,
+                            hubcap_groups=hcg_tup,
+                            num_rays=nr,
+                            disable=dis,
+                        )
+                    )
+
     variables: list[VarDef] = []
     if isinstance(part_data.get("variables"), list):
         for row, _mods in parse_jbeam_table(part_data["variables"]):
@@ -320,6 +465,21 @@ def extract_part_def(part_name: str, part_data: dict[str, Any], source_file: str
             if entry_map:
                 glow_map[mat_key.strip()] = entry_map
 
+    raw_skin_name = part_data.get("skinName")
+    raw_global_skin = part_data.get("globalSkin")
+    raw_skin_type = part_data.get("skinType")
+    skin_name = raw_skin_name.strip() if isinstance(raw_skin_name, str) else ""
+    global_skin = raw_global_skin.strip() if isinstance(raw_global_skin, str) else ""
+    skin_type = raw_skin_type.strip() if isinstance(raw_skin_type, str) else ""
+    dc1 = part_data.get("default_color")
+    dc2 = part_data.get("default_color_2")
+    dc3 = part_data.get("default_color_3")
+    default_colors = (
+        dc1.strip() if isinstance(dc1, str) else "",
+        dc2.strip() if isinstance(dc2, str) else "",
+        dc3.strip() if isinstance(dc3, str) else "",
+    )
+
     return PartDef(
         name=part_name,
         file=source_file,
@@ -327,10 +487,17 @@ def extract_part_def(part_name: str, part_data: dict[str, Any], source_file: str
         title=title,
         slots=slots,
         meshes=meshes,
+        nodes=nodes,
+        beams=beams,
+        wheel_groups=wheel_groups,
         variables=variables,
         components=components,
         glow_map=glow_map,
         raw_slot_type=raw_st,
+        skin_name=skin_name,
+        global_skin=global_skin,
+        skin_type=skin_type,
+        default_colors=default_colors,
     )
 
 

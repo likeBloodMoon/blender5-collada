@@ -28,7 +28,10 @@ from bpy_extras.io_utils import (
 )
 
 from .beamng.check import register_check, run_beamng_checks, unregister_check
+from .beamng.overlay import register_overlay, unregister_overlay
 from .beamng.picker import execute_beamng_import, register_picker, unregister_picker
+from .beamng.skins_ui import register_skins_ui, unregister_skins_ui
+from .beamng.tools_ui import register_tools_ui, unregister_tools_ui
 from .beamng.source import (
     clear_source_cache,
     detect_beamng_install,
@@ -43,7 +46,7 @@ from .export_collada import DocumentExporter, ExportSettings
 from .import_collada import DocumentImporter, ImportSettings
 
 # Public add-on integration API version (checked by external add-ons such as Parts Configurator)
-API_VERSION: tuple[int, int, int] = (1, 6, 0)
+API_VERSION: tuple[int, int, int] = (1, 7, 0)
 
 
 _AXIS_ITEMS = (
@@ -692,6 +695,13 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
         options={"HIDDEN", "SKIP_SAVE"},
     )
 
+    beamng_skin: StringProperty(
+        name="BeamNG Skin",
+        description="Optional livery skin override ('' = from config, 'NONE' = normal color, or skinName)",
+        default="",
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
+
     interactive_picker: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
 
     double_sided_faces: EnumProperty(
@@ -839,6 +849,7 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
                 spread_out=self.spread_out,
                 beamng_materials=self.beamng_materials,
                 beamng_lights=self.beamng_lights,
+                beamng_skin=self.beamng_skin,
                 base_dae_settings=settings,
             )
             report_capped(self, "WARNING", warnings)
@@ -1004,6 +1015,13 @@ class IMPORT_SCENE_OT_beamng_cdae(bpy.types.Operator, ImportHelper):
         default="OFF",
         options={"HIDDEN", "SKIP_SAVE"},
     )
+
+    beamng_skin: StringProperty(
+        name="BeamNG Skin",
+        description="Optional livery skin override ('' = from config, 'NONE' = normal color, or skinName)",
+        default="",
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
     interactive_picker: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
 
     def invoke(self, context, event):
@@ -1094,6 +1112,7 @@ class IMPORT_SCENE_OT_beamng_cdae(bpy.types.Operator, ImportHelper):
                 spread_out=self.spread_out,
                 beamng_materials=self.beamng_materials,
                 beamng_lights=self.beamng_lights,
+                beamng_skin=self.beamng_skin,
                 base_cdae_settings=settings,
             )
             report_capped(self, "WARNING", warnings)
@@ -1275,6 +1294,12 @@ def _sync_preferences(prefs) -> None:
     set_default_report_limit(0 if prefs.warnings_limit == "ALL" else 5)
 
 
+def _on_preferences_update(self, _context) -> None:
+    # A named function, not a lambda: with postponed annotations Blender evaluates the property
+    # definition from a string, and a lambda created there cannot see this module's globals.
+    _sync_preferences(self)
+
+
 def get_addon_preferences(context=None):
     """Return this extension's AddonPreferences instance, or None when running unregistered."""
     ctx = context or bpy.context
@@ -1309,7 +1334,7 @@ class ColladaAddonPreferences(bpy.types.AddonPreferences):
         description="Optional BeamNG.drive install or content/vehicles folder used to find common.zip automatically",
         subtype="DIR_PATH",
         default="",
-        update=lambda self, _ctx: _sync_preferences(self),
+        update=_on_preferences_update,
     )
     default_keep_normals: BoolProperty(
         name="Keep Normals",
@@ -1348,7 +1373,7 @@ class ColladaAddonPreferences(bpy.types.AddonPreferences):
             ("ALL", "Show All", "Show every warning individually"),
         ),
         default="5",
-        update=lambda self, _ctx: _sync_preferences(self),
+        update=_on_preferences_update,
     )
     run_beamng_check_before_export: BoolProperty(
         name="Run BeamNG Check Before Export",
@@ -1402,6 +1427,9 @@ classes = (
 def register():
     register_picker()
     register_check()
+    register_overlay()
+    register_skins_ui()
+    register_tools_ui()
     for cls in classes:
         bpy.utils.register_class(cls)
     _sync_preferences(get_addon_preferences())
@@ -1415,5 +1443,8 @@ def unregister():
     _sync_preferences(None)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
+    unregister_tools_ui()
+    unregister_skins_ui()
+    unregister_overlay()
     unregister_check()
     unregister_picker()
