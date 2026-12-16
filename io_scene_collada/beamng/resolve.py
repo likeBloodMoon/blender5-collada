@@ -889,7 +889,7 @@ def _evaluate_modifiers(
         "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
     }
     for key, val in mods.items():
-        if key in defaults:
+        if key in defaults and not (isinstance(val, str) and val.strip().startswith("$")):
             if isinstance(val, dict):
                 ev_vec: dict[str, float] = {}
                 for axis, default_f in defaults[key].items():

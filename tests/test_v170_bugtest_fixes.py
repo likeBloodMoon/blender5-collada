@@ -320,22 +320,23 @@ print("  PASS B7_import_part_without_parent_collection")
 # ---------------------------------------------------------------------------
 # B8: Malformed pos/rot/scale, malformed materialOverride, and zero scale warnings
 # ---------------------------------------------------------------------------
-def _resolve_single_mod(part_name, mesh_name, mods_dict):
+def _resolve_single_mod(part_name, mesh_name, mods_dict, components=None):
     idx = PartIndex()
-    jbeam = {
-        part_name: {
-            "slotType": "main",
-            "nodes": [
-                ["id", "posX", "posY", "posZ"],
-                {"group": "g"},
-                ["n0", 0.0, 0.0, 0.0],
-            ],
-            "flexbodies": [
-                ["mesh", "[group]:", "nonFlexMaterials"],
-                [mesh_name, ["g"], [], mods_dict],
-            ],
-        }
+    part_def = {
+        "slotType": "main",
+        "nodes": [
+            ["id", "posX", "posY", "posZ"],
+            {"group": "g"},
+            ["n0", 0.0, 0.0, 0.0],
+        ],
+        "flexbodies": [
+            ["mesh", "[group]:", "nonFlexMaterials"],
+            [mesh_name, ["g"], [], mods_dict],
+        ],
     }
+    if components is not None:
+        part_def["components"] = components
+    jbeam = {part_name: part_def}
     idx.add_jbeam_text(json.dumps(jbeam), f"vehicles/{part_name}/{part_name}.jbeam")
     pc = parse_pc('{"format": 2, "parts": {}}', f"vehicles/{part_name}/base.pc")
     return resolve_config(pc, idx.parts, {}, own_meshes={mesh_name})
@@ -373,6 +374,17 @@ b8_valid_cases = [
 for cid, mods in b8_valid_cases:
     res = _resolve_single_mod(f"part_{cid}", f"mesh_{cid}", mods)
     assert len(res.warnings) == 0, f"{cid}: expected 0 warnings for valid/null input, got {res.warnings}"
+
+# Valid $-expression pos/rot/scale referencing a component dict must NOT warn and mesh must still resolve
+res_expr_pos = _resolve_single_mod(
+    "part_expr_pos",
+    "mesh_expr_pos",
+    {"pos": "$=$components.someOffset"},
+    components={"someOffset": {"x": 0, "y": 0.11, "z": 0}},
+)
+assert not any("has invalid" in w for w in res_expr_pos.warnings), res_expr_pos.warnings
+assert len(res_expr_pos.warnings) == 0, res_expr_pos.warnings
+assert [m.name for m in res_expr_pos.meshes] == ["mesh_expr_pos"], res_expr_pos.meshes
 
 print("  PASS B8_malformed_modifier_and_materialOverride_warnings")
 
