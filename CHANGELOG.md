@@ -4,6 +4,16 @@ All notable changes to **Collada (DAE) Import/Export for Blender 5.0+** are docu
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-13
+
+- Added: **Full JBeam Flexbody & Prop Placement** — evaluates `pos`, `rot` (BeamNG ZXY intrinsic), `scale`, `nodeOffset*`, `nodeMove*`, `nodeRotate*`, `ignoreNodeOffset`, `disable` rows, dynamic `materialOverride` (`$=`/`$var`), linked-duplicate instancing with per-object material overrides, Torque3D `FlexMesh` non-zero `.dae` node translation compensation, and full `props` rest-pose placement from `idRef:`/`idX:`/`idY:` / `baseTranslation*` / `baseRotation*`
+- Added: **BeamNG Skins & Live Paint/Skin UI** — parses `paint_design` / `skin_*` parts and `skin` overlays, with live skin & Paint 1/2/3 switching in the Shader Editor / Material properties (`io_scene_collada/beamng/skins_ui.py`)
+- Added: **JBeam Node & Beam Viewport Overlay + Modder Tools** — toggleable GPU overlay for JBeam nodes, labels, and deduplicated beams (`overlay.py`), Origin ↔ In-Game placement toggle, Copy JBeam Transform, Outliner side-tag clarity (`[FL]`/`[FR]`/`[RL]`/`[RR]`), and 1.7-aware BeamNG Check
+- Fixed: **BeamNG `$.` namespace placeholder resolution** — added shared `resolve_jbeam_string()` matching `lua/common/jbeam/variables.lua:70-71` (`(vars['$prefix'] or '') .. name .. (vars['$suffix'] or '')`) and applied it per slot instance to node IDs, node/flexbody/wheel groups, `breakGroup`/`deformGroup`, beam endpoints, and `{"name": ...}` modifiers (fixes `logs`, `eu_trailers`, `blockwall`, `wall`, `rock_pile`, `shipping_container`, `containerTrailer`, and all repeated template parts)
+- Fixed: **Unbound flexbody variant skipping** — matches `lua/common/jbeam/sections/meshs.lua:245-313` by skipping flexbody rows whose bound node groups contain 0 nodes in the resolved config while preserving runtime-generated wheel/hub/hubcap groups derived from resolved wheel sections (`wheels`, `pressureWheels`, `hubWheels*`, `monoHubWheels`); reports `"N flexbodies skipped: no nodes in their groups"` in the import summary/report and keeps skipped variants in `Alternatives` under `CONFIG_PLUS_HIDDEN` mode
+- Fixed: **Slot-level flexbody modifier inheritance** — propagates slot-level `pos`/`rot`/`scale`/`materialOverride` down the slot tree onto child flexbodies (matching `lua/common/jbeam/slotSystem.lua:89-117, 262-263`, fixing `porta_potty` and `pigeon_gamblerbed`)
+- Tests: Added `tests/test_v170_flexbody_overlay.py`, `tests/test_v170_modder_tools.py`, `tests/test_v170_qa_fixes.py`, `tests/test_v170_template_variants.py`, and `tests/test_beamng_skins.py`
+
 ## [1.6.0] - 2026-12-04
 
 - Added (#15): **Add-on Settings page** (`Preferences → Add-ons`) with BeamNG.drive folder detection (used as automatic `common.zip` fallback), default interactive export options, warning display limit (`First 5` / `Show All`), pre-export BeamNG Check toggle, and source cache counter/clear button

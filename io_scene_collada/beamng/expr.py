@@ -21,7 +21,15 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["ExprError", "eval_mesh_expr", "eval_modifier_expr", "eval_string_expr", "extract_string_literals"]
+__all__ = [
+    "ExprError",
+    "eval_bool_expr",
+    "eval_mesh_expr",
+    "eval_modifier_expr",
+    "eval_slot_var_expr",
+    "eval_string_expr",
+    "extract_string_literals",
+]
 
 
 class ExprError(ValueError):
@@ -40,7 +48,7 @@ _TOK_RE = re.compile(
     \s*(?:
       (?P<STR>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")
     | (?P<NUM>(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)
-    | (?P<OP>\.\.|==|~=|<=|>=|[+\-*/%<>()\[\].,])
+    | (?P<OP>\.\.|==|~=|<=|>=|[+\-*/%^<>()\[\].,])
     | (?P<VAR>\$[A-Za-z0-9_]+)
     | (?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
     | (?P<BAD>.)
@@ -296,7 +304,37 @@ class _ExprParser:
         if tok == ("OP", "+"):
             self._consume()
             return self._parse_unary(active)
-        return self._parse_primary(active)
+        return self._parse_pow(active)
+
+    @staticmethod
+    def _safe_pow(a: Any, b: Any) -> float:
+        if a is None or b is None:
+            raise ExprError("Arithmetic '^' on nil")
+        fa, fb = float(a), float(b)
+        if abs(fb) > 1000.0:
+            raise ExprError(f"Exponent {fb} out of safe bounds")
+        if fa < 0.0 and not fb.is_integer():
+            raise ExprError(f"Negative base {fa} with fractional exponent {fb}")
+        try:
+            res = fa**fb
+        except (ValueError, OverflowError, ZeroDivisionError) as exc:
+            raise ExprError(f"Power error: {exc}") from exc
+        if not math.isfinite(res):
+            raise ExprError("Non-finite power result")
+        return float(res)
+
+    def _parse_pow(self, active: bool = True) -> Any:
+        left = self._parse_primary(active)
+        if self._peek() == ("OP", "^"):
+            self._consume()
+            # Lua '^' is right-associative and allows unary minus on the RHS (e.g. 2^-3, 2^3^2)
+            right = self._parse_unary(active)
+            if not active:
+                return None
+            if isinstance(left, _RandomCandidates) or isinstance(right, _RandomCandidates):
+                return self._combine_candidates(left, right, self._safe_pow)
+            return self._safe_pow(left, right)
+        return left if active else None
 
     def _parse_primary(self, active: bool = True) -> Any:
         tok = self._peek()
@@ -327,6 +365,18 @@ class _ExprParser:
                 return False if active else None
             if text == "nil":
                 return None
+            if text == "pi":
+                return math.pi if active else None
+            if text == "math" and self._peek() == ("OP", "."):
+                self._consume("OP", ".")
+                attr = self._consume("IDENT")[1]
+                if attr == "pi":
+                    return math.pi if active else None
+                if self._peek() == ("OP", "("):
+                    return self._parse_call(attr, active)
+                if not active:
+                    return None
+                raise ExprError(f"Unknown identifier 'math.{attr}'")
             if self._peek() == ("OP", "("):
                 return self._parse_call(text, active)
             if not active:
@@ -419,31 +469,68 @@ class _ExprParser:
                 return _RandomCandidates(tuple(range(lo, hi + 1)))
             raise ExprError(f"random() expects 0..2 args, got {len(args)}")
 
-        if func_name in ("round", "floor", "ceil", "abs", "sign", "tostring", "tonumber"):
+        unary_math_fns = {
+            "round": _lua_round,
+            "floor": lambda x: int(math.floor(float(x))),
+            "ceil": lambda x: int(math.ceil(float(x))),
+            "abs": lambda x: abs(float(x)),
+            "sign": lambda x: (1 if float(x) > 0 else (-1 if float(x) < 0 else 0)),
+            "tostring": _lua_to_str,
+            "tonumber": lambda x: float(x) if x is not None else None,
+            "sin": lambda x: math.sin(float(x)),
+            "cos": lambda x: math.cos(float(x)),
+            "tan": lambda x: math.tan(float(x)),
+            "asin": lambda x: math.asin(max(-1.0, min(1.0, float(x)))),
+            "acos": lambda x: math.acos(max(-1.0, min(1.0, float(x)))),
+            "atan": lambda x: math.atan(float(x)),
+            "sqrt": lambda x: math.sqrt(float(x)),
+            "exp": lambda x: math.exp(float(x)),
+            "rad": lambda x: math.radians(float(x)),
+            "radians": lambda x: math.radians(float(x)),
+            "deg": lambda x: math.degrees(float(x)),
+            "degrees": lambda x: math.degrees(float(x)),
+            "square": lambda x: float(x) * float(x),
+        }
+        if func_name in unary_math_fns:
             if len(args) != 1:
                 raise ExprError(f"{func_name}() expects 1 arg")
-            fn_map = {
-                "round": _lua_round,
-                "floor": lambda x: int(math.floor(float(x))),
-                "ceil": lambda x: int(math.ceil(float(x))),
-                "abs": lambda x: abs(float(x)),
-                "sign": lambda x: (1 if float(x) > 0 else (-1 if float(x) < 0 else 0)),
-                "tostring": _lua_to_str,
-                "tonumber": lambda x: float(x) if x is not None else None,
-            }
-            fn = fn_map[func_name]
+            fn = unary_math_fns[func_name]
             a0 = args[0]
+
+            def _call_safe(v: Any) -> Any:
+                try:
+                    return fn(v)
+                except (ValueError, OverflowError, TypeError) as exc:
+                    raise ExprError(f"{func_name}() error: {exc}") from exc
+
             if isinstance(a0, _RandomCandidates):
                 vals: list[Any] = []
                 seen_u: set[tuple[type, Any]] = set()
                 for v in a0.values:
-                    rv = fn(v)
+                    rv = _call_safe(v)
                     key = (type(rv), rv)
                     if key not in seen_u:
                         seen_u.add(key)
                         vals.append(rv)
                 return _RandomCandidates(tuple(vals))  # type: ignore[arg-type]
-            return fn(a0)
+            return _call_safe(a0)
+
+        if func_name == "log" and len(args) in (1, 2):
+            try:
+                fx = float(args[0])
+                if fx <= 0.0:
+                    raise ExprError("log() domain error")
+                if len(args) == 2:
+                    return math.log(fx, float(args[1]))
+                return math.log(fx)
+            except (ValueError, OverflowError, ZeroDivisionError) as exc:
+                raise ExprError(f"log() error: {exc}") from exc
+
+        if func_name == "atan2" and len(args) == 2:
+            return math.atan2(float(args[0]), float(args[1]))
+
+        if func_name == "pow" and len(args) == 2:
+            return self._safe_pow(args[0], args[1])
 
         if func_name in ("min", "max") and args:
             fn = min if func_name == "min" else max
@@ -494,6 +581,73 @@ def _strip_expr_prefix(expr_str: str) -> str:
     return s
 
 
+def _format_jbeam_affix(
+    val: Any,
+    vars_dict: dict[str, Any],
+    components_dict: dict[str, Any],
+    _depth: int,
+) -> str:
+    """Format a ``$prefix`` or ``$suffix`` variable value to a Lua-compatible string."""
+    if val is None or val is False:
+        return ""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return _lua_to_str(val)
+    if isinstance(val, str):
+        if val.startswith("$") and _depth < 8:
+            ev = resolve_jbeam_string(val, vars_dict, components_dict, _depth=_depth + 1)
+            return ev or ""
+        return val
+    return ""
+
+
+def resolve_jbeam_string(
+    val: Any,
+    vars_dict: dict[str, Any],
+    components_dict: dict[str, Any],
+    *,
+    _depth: int = 0,
+) -> str | None:
+    """Resolve a BeamNG jbeam string placeholder (``$.``, ``$=``, or ``$var``).
+
+    Semantics verified against ``lua/common/jbeam/variables.lua`` (``resolveJbeamVarString``,
+    lines 70-85):
+      - ``$.name`` expands to ``(vars['$prefix'] or '') .. name .. (vars['$suffix'] or '')``
+        for the current slot instance's variable scope, giving repeated template parts
+        (blocks, logs, axles, containers) distinct node IDs, groups, and breakGroups.
+      - ``$=expr`` evaluates a jbeam expression and converts strings/numbers via Lua rules.
+      - ``$var`` (excluding merge prefixes ``$+``, ``$<``, ``$>``, ``$*``) looks up ``vars[val]``.
+    """
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    if s.startswith("$."):
+        prefix = _format_jbeam_affix(vars_dict.get("$prefix"), vars_dict, components_dict, _depth)
+        suffix = _format_jbeam_affix(vars_dict.get("$suffix"), vars_dict, components_dict, _depth)
+        out = f"{prefix}{s[2:]}{suffix}".strip()
+        return out or None
+    if s.startswith("$="):
+        try:
+            res = _ExprParser(s[2:].strip(), vars_dict, components_dict, expand_random=False).parse()
+        except (ExprError, TypeError, ValueError, ZeroDivisionError, OverflowError, RecursionError):
+            return None
+        if isinstance(res, str) and res.strip():
+            return res.strip()
+        if isinstance(res, (int, float)) and not isinstance(res, bool) and math.isfinite(float(res)):
+            return _lua_to_str(res)
+        return None
+    if s.startswith("$") and len(s) >= 2 and s[1] not in ("+", "<", ">", "*") and _depth < 8:
+        if s in vars_dict:
+            v = vars_dict[s]
+            if isinstance(v, str):
+                return resolve_jbeam_string(v, vars_dict, components_dict, _depth=_depth + 1)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return _lua_to_str(v)
+            return None
+    return s
+
+
 def eval_mesh_expr(
     expr_str: str,
     vars_dict: dict[str, Any],
@@ -508,6 +662,14 @@ def eval_mesh_expr(
       - Fallback on evaluation failure: extracts all string literals in ``known_meshes``,
         sets ``is_multi_candidate=True``, and includes a warning with the expression text.
     """
+    stripped = expr_str.strip()
+    if stripped.startswith("$."):
+        resolved = resolve_jbeam_string(stripped, vars_dict, components_dict)
+        return ([resolved], False, []) if resolved else ([], False, [])
+    if stripped.startswith("$") and not stripped.startswith("$="):
+        resolved = resolve_jbeam_string(stripped, vars_dict, components_dict)
+        if resolved and not resolved.startswith("$"):
+            return [resolved], False, []
     body = _strip_expr_prefix(expr_str)
     try:
         val = _ExprParser(body, vars_dict, components_dict).parse()
@@ -582,19 +744,68 @@ def eval_string_expr(
     val: Any,
     vars_dict: dict[str, Any],
     components_dict: dict[str, Any],
+    *,
+    _depth: int = 0,
 ) -> str | None:
-    """Safely evaluate a string expression (e.g. dynamic glowMap target) to a single string."""
+    """Safely evaluate a string expression ($=..., $.name, or $var) to a single non-empty string."""
+    return resolve_jbeam_string(val, vars_dict, components_dict, _depth=_depth)
+
+
+def eval_bool_expr(
+    val: Any,
+    vars_dict: dict[str, Any],
+    components_dict: dict[str, Any],
+    *,
+    _depth: int = 0,
+) -> bool:
+    """Safely evaluate a BeamNG boolean modifier (e.g. row ``disable``) strictly matching ``== true``."""
+    if val is True:
+        return True
+    if val is False or val is None:
+        return False
     if not isinstance(val, str):
-        return None
+        return False
     s = val.strip()
     if not s:
-        return None
-    if not s.startswith("$="):
-        return s
-    try:
-        res = _ExprParser(s[2:].strip(), vars_dict, components_dict, expand_random=False).parse()
-    except (ExprError, TypeError, ValueError, ZeroDivisionError, OverflowError, RecursionError):
-        return None
-    if isinstance(res, str) and res.strip():
-        return res.strip()
-    return None
+        return False
+    if s.startswith("$="):
+        try:
+            res = _ExprParser(s[2:].strip(), vars_dict, components_dict, expand_random=False).parse()
+        except (ExprError, TypeError, ValueError, ZeroDivisionError, OverflowError, RecursionError):
+            return False
+        return res is True
+    if s.startswith("$") and _depth < 8 and s in vars_dict:
+        return eval_bool_expr(vars_dict[s], vars_dict, components_dict, _depth=_depth + 1)
+    return False
+
+
+def eval_slot_var_expr(
+    val: Any,
+    vars_dict: dict[str, Any],
+    components_dict: dict[str, Any],
+) -> Any:
+    """Pre-evaluate a slot-scoped variable entry (``$=``, ``$.``, or ``$var``) against parent scope.
+
+    Returns the evaluated scalar (int/float/bool/str) on success, or the original ``val``
+    unchanged if it is not a resolvable expression or references a variable not yet defined.
+    """
+    if not isinstance(val, str):
+        return val
+    s = val.strip()
+    if s.startswith("$."):
+        resolved = resolve_jbeam_string(s, vars_dict, components_dict)
+        return resolved if resolved is not None else ""
+    if s.startswith("$="):
+        try:
+            res = _ExprParser(s[2:].strip(), vars_dict, components_dict, expand_random=False).parse()
+        except (ExprError, TypeError, ValueError, ZeroDivisionError, OverflowError, RecursionError):
+            return val
+        if res is None or isinstance(res, _RandomCandidates):
+            return val
+        if isinstance(res, float) and res.is_integer():
+            return int(res)
+        return res
+    if s.startswith("$") and len(s) >= 2 and s[1] not in ("+", "<", ">", "*"):
+        if s in vars_dict:
+            return vars_dict[s]
+    return val

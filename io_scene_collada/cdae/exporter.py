@@ -100,6 +100,7 @@ def _build_gpu_mesh_data(
     material_list: list[str],
     warnings: list[str] | None = None,
     mesh_name: str = "",
+    slot_materials: list | None = None,
 ) -> dict | None:
     """Extract triangulated GPU-split vertex buffers, tangents, and TSDrawPrimitives from a Blender Mesh."""
     n_polys = len(me.polygons)
@@ -157,9 +158,10 @@ def _build_gpu_mesh_data(
     tri_mat_slots = np.empty(n_tris, dtype=np.int32)
     me.loop_triangles.foreach_get("material_index", tri_mat_slots)
 
-    # Map local material slots to global shape material list
+    # Map local material slots to global shape material list (honoring per-object material slots)
     slot_to_global: dict[int, int] = {}
-    for slot_i, ma in enumerate(me.materials):
+    effective_mats = slot_materials if slot_materials is not None else list(me.materials)
+    for slot_i, ma in enumerate(effective_mats):
         if ma is not None:
             mname = ma.name
             if mname not in global_mat_indices:
@@ -508,6 +510,34 @@ class CdaeExporter:
             for k in range(len(ch_list) - 1):
                 next_sibling[ch_list[k]] = ch_list[k + 1]
 
+        # Compute export node/object names honoring beamng_dae_name with collision guard
+        dae_name_counts: dict[str, int] = {}
+        for ob in node_obs:
+            raw_dae = ob.get("beamng_dae_name")
+            if isinstance(raw_dae, str) and raw_dae.strip():
+                key = raw_dae.strip()
+                dae_name_counts[key] = dae_name_counts.get(key, 0) + 1
+        cdae_export_names: dict[int, str] = {}
+        used_export_names: set[str] = set()
+        warned_dup_dae: set[str] = set()
+        for i, ob in enumerate(node_obs):
+            raw_dae = ob.get("beamng_dae_name")
+            has_dae = isinstance(raw_dae, str) and bool(raw_dae.strip())
+            base_nm = raw_dae.strip() if has_dae else ob.name
+            if base_nm in used_export_names:
+                if has_dae and base_nm not in warned_dup_dae:
+                    warned_dup_dae.add(base_nm)
+                    self.warnings.append(
+                        f"Exported {dae_name_counts.get(base_nm, 2)} objects sharing BeamNG mesh name "
+                        f"'{base_nm}'; BeamNG expects one origin-centered mesh per JBeam flexbody"
+                    )
+                cand = ob.name if ob.name not in used_export_names else f"{base_nm}_{len(used_export_names)}"
+                used_export_names.add(cand)
+                cdae_export_names[i] = cand
+            else:
+                used_export_names.add(base_nm)
+                cdae_export_names[i] = base_nm
+
         for i, ob in enumerate(node_obs):
             p_idx = ob_to_node_idx[ob.parent] if (ob.parent in ob_to_node_idx) else -1
             mw_full = ob.matrix_world
@@ -538,7 +568,7 @@ class CdaeExporter:
             node_scales[i] = None if is_rigid else (rigid_q.inverted() @ mw_full)
 
             nodes_arr[i] = (
-                _add_name(ob.name),
+                _add_name(cdae_export_names[i]),
                 p_idx,
                 -1,  # first_object filled below
                 first_child[i],
@@ -590,13 +620,16 @@ class CdaeExporter:
                     )
                 if should_remove:
                     temp_meshes.append(me_copy)
+                exp_name = cdae_export_names[ni]
+                slot_mats = [s.material for s in ob.material_slots] if len(ob.material_slots) > 0 else None
                 mdata = _build_gpu_mesh_data(
                     me_copy,
                     node_scales[ni],
                     global_mat_indices,
                     material_list,
                     warnings=self.warnings,
-                    mesh_name=ob.name,
+                    mesh_name=exp_name,
+                    slot_materials=slot_mats,
                 )
 
                 if mdata is None:
@@ -605,13 +638,13 @@ class CdaeExporter:
                 mesh_idx = len(exported_meshes)
                 obj_idx = len(obj_rows)
                 exported_meshes.append(mdata)
-                obj_names.append(ob.name)
+                obj_names.append(exp_name)
                 total_tris += mdata["num_tris"]
 
                 # Link object onto its node
                 prev_first = int(nodes_arr[ni]["first_object"])
                 nodes_arr[ni]["first_object"] = obj_idx
-                obj_rows.append((_add_name(ob.name), 1, mesh_idx, ni, prev_first, -1))
+                obj_rows.append((_add_name(exp_name), 1, mesh_idx, ni, prev_first, -1))
 
                 # Track world-space shape bounds (verts already have residual baked in)
                 mw_r = np.array(rigid_worlds[ni], dtype=np.float64)

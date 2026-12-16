@@ -485,7 +485,10 @@ def _build_stage_shader(
         )
         links.new(pal_tex.outputs["Color"], grp.inputs["Palette Mask"])
         grp.inputs["Use Palette"].default_value = 1.0
-        grp.inputs["Instance Diffuse"].default_value = 1.0 if stage.instance_diffuse else 0.0
+        # When colorPaletteMap is present, its R/G/B channels drive Paint 1/2/3 exclusively;
+        # instanceDiffuse must stay 0.0 so Paint 1 does not tint Paint 2/3 or uncolored decals
+        # (e.g. covet.skin.custom defines both colorPaletteMap and instanceDiffuse: true).
+        grp.inputs["Instance Diffuse"].default_value = 0.0
         if ao_tex is not None:
             links.new(ao_tex.outputs["Color"], grp.inputs["Ambient Occlusion"])
         else:

@@ -323,6 +323,39 @@ class SceneMixin:
             self._write_node(child)
             self.marked_ptrs.discard(ptr)
 
+    def _get_export_node_name(self, ob: Object) -> str:
+        """Return the COLLADA node name to write for ``ob`` (honoring ``beamng_dae_name`` with collision guard)."""
+        cache = getattr(self, "_export_node_name_cache", None)
+        if cache is None:
+            cache = {}
+            self._export_node_name_cache = cache
+            # Precompute export names across export_set so duplicates on beamng_dae_name warn & disambiguate
+            counts: dict[str, int] = {}
+            for item in self.export_set:
+                dae_nm = item.get("beamng_dae_name")
+                if isinstance(dae_nm, str) and dae_nm.strip():
+                    counts[dae_nm.strip()] = counts.get(dae_nm.strip(), 0) + 1
+            used_names: set[str] = set()
+            warned_dups: set[str] = set()
+            for item in self.export_set:
+                raw_dae = item.get("beamng_dae_name")
+                base = raw_dae.strip() if (isinstance(raw_dae, str) and raw_dae.strip()) else item.name
+                if base in used_names:
+                    # Collision inside the same export set (e.g. multiple linked duplicates exported together)
+                    if isinstance(raw_dae, str) and raw_dae.strip() and base not in warned_dups:
+                        warned_dups.add(base)
+                        self.warnings.append(
+                            f"Exported {counts.get(base, 2)} objects sharing BeamNG mesh name '{base}'; "
+                            f"BeamNG expects one origin-centered mesh per JBeam flexbody"
+                        )
+                    cand = item.name if item.name not in used_names else f"{base}_{len(used_names)}"
+                    used_names.add(cand)
+                    cache[item.as_pointer()] = cand
+                else:
+                    used_names.add(base)
+                    cache[item.as_pointer()] = base
+        return cache.get(ob.as_pointer(), ob.name)
+
     def _write_node(self, ob: Object) -> None:
         ob_ptr = ob.as_pointer()
         child_objects = list(self._children_by_parent_ptr.get(ob_ptr, ()))
@@ -338,8 +371,9 @@ class SceneMixin:
 
         if can_export:
             self.marked_ptrs.discard(ob_ptr)
-            node_id = self.id_map.translate_id(ob.name)
-            node_name = encode_xml(ob.name)
+            raw_node_name = self._get_export_node_name(ob)
+            node_id = self.id_map.translate_id(raw_node_name)
+            node_name = encode_xml(raw_node_name)
             self.sw.open_element("node", [("id", node_id), ("name", node_name), ("type", "NODE")])
 
             has_skin_ctrl = ob.type == "MESH" and armature_exported and (ob_ptr in self._exported_skin_ptrs)
@@ -397,9 +431,10 @@ class SceneMixin:
             self._write_node_list(child_objects)
 
     def _write_transform_decomposed(self, loc: Vector, rot: Euler, scale: Vector) -> None:
-        # Exact order from TransformWriter::add_transform()!
-        self.sw.open_element("scale", [("sid", "scale")])
-        self.sw.append_values((fmt_f32(scale.x), fmt_f32(scale.y), fmt_f32(scale.z)))
+        # Standard COLLADA 1.4.1 T·Rz·Ry·Rx·S order (#60) so decomposed nodes
+        # round-trip to the exact Blender transform (4.5.1 wrote S·R·T in reverse).
+        self.sw.open_element("translate", [("sid", "location")])
+        self.sw.append_values((fmt_f32(loc.x), fmt_f32(loc.y), fmt_f32(loc.z)))
         self.sw.close_element()
         self.sw.open_element("rotate", [("sid", "rotationZ")])
         self.sw.append_values(("0", "0", "1", fmt_f32(math.degrees(rot.z))))
@@ -410,8 +445,8 @@ class SceneMixin:
         self.sw.open_element("rotate", [("sid", "rotationX")])
         self.sw.append_values(("1", "0", "0", fmt_f32(math.degrees(rot.x))))
         self.sw.close_element()
-        self.sw.open_element("translate", [("sid", "location")])
-        self.sw.append_values((fmt_f32(loc.x), fmt_f32(loc.y), fmt_f32(loc.z)))
+        self.sw.open_element("scale", [("sid", "scale")])
+        self.sw.append_values((fmt_f32(scale.x), fmt_f32(scale.y), fmt_f32(scale.z)))
         self.sw.close_element()
 
     def _get_export_object_matrix(self, ob: Object) -> Matrix:
@@ -454,17 +489,32 @@ class SceneMixin:
             self._write_transform_decomposed(Vector((0.0, 0.0, 0.0)), Euler((0.0, 0.0, 0.0)), Vector((1.0, 1.0, 1.0)))
 
     def _write_material_bindings(self, ob: Object) -> None:
-        mats = [slot.material for slot in ob.material_slots if slot.material is not None]
+        mesh = ob.data
+        mesh_mats = list(getattr(mesh, "materials", ()))
+        # Pair each slot's (geometry_symbol_mat, object_target_mat) so per-object
+        # materialOverride slots on linked duplicates bind the shared geometry symbol
+        # to each instance's own target material.
+        bindings: list[tuple] = []
+        seen_target_ptrs: set[int] = set()
+        for slot_i, slot in enumerate(ob.material_slots):
+            target_ma = slot.material
+            if target_ma is None:
+                continue
+            sym_ma = (
+                mesh_mats[slot_i]
+                if (slot_i < len(mesh_mats) and mesh_mats[slot_i] is not None)
+                else target_ma
+            )
+            bindings.append((sym_ma, target_ma))
+            seen_target_ptrs.add(target_ma.as_pointer())
         extra = getattr(self, "_extra_ob_materials", {}).get(ob.as_pointer())
         if extra:
-            seen_ptrs = {m.as_pointer() for m in mats}
             for ma in extra:
-                if ma.as_pointer() not in seen_ptrs:
-                    seen_ptrs.add(ma.as_pointer())
-                    mats.append(ma)
-        if not mats:
+                if ma.as_pointer() not in seen_target_ptrs:
+                    seen_target_ptrs.add(ma.as_pointer())
+                    bindings.append((ma, ma))
+        if not bindings:
             return
-        mesh = ob.data
         uv_layers = list(getattr(mesh, "uv_layers", ()))
         active_uv_rel = 0
         for i, uvl in enumerate(uv_layers):
@@ -491,9 +541,10 @@ class SceneMixin:
 
         self.sw.open_element("bind_material")
         self.sw.open_element("technique_common")
-        for ma in mats:
-            mat_id = get_material_id(self.id_map, ma)
-            self.sw.open_element("instance_material", [("symbol", mat_id), ("target", f"#{mat_id}")])
+        for sym_ma, target_ma in bindings:
+            sym_id = get_material_id(self.id_map, sym_ma)
+            target_id = get_material_id(self.id_map, target_ma)
+            self.sw.open_element("instance_material", [("symbol", sym_id), ("target", f"#{target_id}")])
             map_idx = 0
             for i, uvl in enumerate(uv_layers):
                 if not self.settings.active_uv_only or i == active_uv_idx:

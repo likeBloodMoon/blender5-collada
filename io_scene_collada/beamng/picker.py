@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import zipfile
 from typing import Any
 
@@ -20,13 +21,29 @@ from bpy.props import (
     IntProperty,
     StringProperty,
 )
-from mathutils import Vector
+from mathutils import Euler, Matrix, Vector
 
 from ..cdae.importer import CdaeImporter, CdaeImportSettings
 from ..import_collada import DocumentImporter, ImportSettings
 from .materials_ctx import BeamngMaterialContext
+from .overlay import (
+    JBEAM_BEAM_COUNT_PROP,
+    JBEAM_BEAMS_PROP,
+    JBEAM_NODE_COUNT_PROP,
+    JBEAM_NODES_PROP,
+    clear_overlay_cache,
+    serialize_jbeam_beams,
+    serialize_jbeam_nodes,
+)
 from .pbr_nodes import DEFAULT_GLASS_OPACITY, apply_paint_properties_to_object
-from .resolve import ResolvedConfig, ResolvedMesh, resolve_config
+from .resolve import ResolvedConfig, ResolvedMesh, collect_available_skins, resolve_config
+from .skins_ui import SKIN_NONE_ID, sync_skin_ui_from_collection
+from .tools_ui import (
+    AT_ORIGIN_PROP,
+    ORIG_MATRIX_PROP,
+    PLACED_MATRIX_PROP,
+    matrix_to_flat16,
+)
 from .source import (
     ConfigEntry,
     ModelFileEntry,
@@ -38,8 +55,10 @@ from .source import (
 # Module-level references required by Blender for dynamic EnumProperty callbacks (spec 6.2)
 _ENUM_VEHICLES_CACHE: list[tuple[str, str, str]] = []
 _ENUM_CONFIGS_CACHE: list[tuple[str, str, str]] = []
+_ENUM_SKINS_CACHE: list[tuple[str, str, str]] = []
 
 _NO_CONFIG_ID = "__NONE__"
+_SKIN_FROM_CONFIG_ID = "__CONFIG__"
 
 
 # ---------------------------------------------------------------------------
@@ -60,6 +79,174 @@ def _set_collection_excluded(context, coll, exclude: bool = True) -> None:
     lc = _find_layer_collection(context.view_layer.layer_collection, coll)
     if lc is not None:
         lc.exclude = exclude
+
+
+def _build_flexbody_matrix(rm: ResolvedMesh) -> Matrix:
+    """Build the 4x4 BeamNG flexbody placement matrix (T · R_ZXY · S).
+
+    BeamNG flexbody ``rot`` is applied Z -> X -> Y (Ry(ry) @ Rx(rx) @ Rz(rz)),
+    matching Blender's ``Euler((rad(rx), rad(ry), rad(rz)), 'ZXY')``.
+    """
+    rx, ry, rz = rm.placement_rot_deg
+    sx, sy, sz = rm.placement_scale
+    rot_mat = Euler((math.radians(rx), math.radians(ry), math.radians(rz)), "ZXY").to_matrix().to_4x4()
+    scale_mat = Matrix.Diagonal((sx, sy, sz, 1.0))
+    return Matrix.Translation(rm.placement_pos) @ rot_mat @ scale_mat
+
+
+def _apply_flexbody_to_orig(flex_mat: Matrix, orig_world: Matrix) -> Matrix:
+    """Combine a BeamNG flexbody transform with a mesh's original .dae node transform.
+
+    Torque3D ``FlexMesh::setInitialTransformation`` inverts non-zero ``.dae`` node translation
+    while preserving node rotation and scale (e.g. ``us_semi`` wigwag and driveshaft spacer).
+    """
+    if orig_world.translation.length > 1e-4:
+        eff_orig = orig_world.copy()
+        eff_orig[0][3] = -orig_world[0][3]
+        eff_orig[1][3] = -orig_world[1][3]
+        eff_orig[2][3] = -orig_world[2][3]
+        return flex_mat @ eff_orig
+    return flex_mat @ orig_world
+
+
+def _build_prop_placed_matrix(rm: ResolvedMesh, orig_world: Matrix) -> Matrix | None:
+    """Build the 4x4 BeamNG prop rest-pose world matrix, preserving the .dae node's unit scale."""
+    r9 = rm.prop_rot_mat3
+    if r9 is None or len(r9) != 9:
+        return None
+    _ol, _or, orig_scl = orig_world.decompose()
+    rot4 = Matrix((
+        (r9[0], r9[1], r9[2], 0.0),
+        (r9[3], r9[4], r9[5], 0.0),
+        (r9[6], r9[7], r9[8], 0.0),
+        (0.0, 0.0, 0.0, 1.0),
+    ))
+    scl4 = Matrix.Diagonal((orig_scl.x, orig_scl.y, orig_scl.z, 1.0))
+    return Matrix.Translation(rm.placement_pos) @ rot4 @ scl4
+
+
+def _material_name_matches(mat_name: str, target_name: str) -> bool:
+    """Match a Blender material name (including optional .001 suffix) against a jbeam material name."""
+    if not mat_name or not target_name:
+        return False
+    m_low = mat_name.strip().lower()
+    t_low = target_name.strip().lower()
+    if m_low == t_low:
+        return True
+    # Strip Blender numeric suffix (e.g. "disc_brake.001" -> "disc_brake")
+    dot = m_low.rfind(".")
+    if dot > 0 and m_low[dot + 1 :].isdigit():
+        return m_low[:dot] == t_low
+    return False
+
+
+def _apply_material_overrides(
+    ob,
+    overrides: tuple[tuple[str, str], ...],
+    mat_ctx: BeamngMaterialContext,
+    *,
+    dae_dir: str = "",
+) -> None:
+    """Apply BeamNG ``materialOverride`` pairs per-object so linked duplicates keep shared Mesh data."""
+    if not overrides or not ob.material_slots:
+        return
+    for src_name, dst_name in overrides:
+        if not src_name or not dst_name:
+            continue
+        for slot in ob.material_slots:
+            cur_mat = slot.material
+            if cur_mat is None:
+                continue
+            if _material_name_matches(cur_mat.name, src_name):
+                dst_mat = mat_ctx.get_or_create_override_material(
+                    dst_name, source_mat=cur_mat, dae_dir=dae_dir
+                )
+                slot.link = "OBJECT"
+                slot.material = dst_mat
+
+
+_CORNER_RE = re.compile(r"(?:^|[_\-/])(FL|FR|RL|RR)(?:[_\-/]|$)", re.IGNORECASE)
+_FRONT_RE = re.compile(r"(?:^|[_\-/])(F|front)(?:[_\-/0-9]|$)", re.IGNORECASE)
+_REAR_RE = re.compile(r"(?:^|[_\-/])(R|rear)(?:[_\-/0-9]|$)", re.IGNORECASE)
+_LEFT_RE = re.compile(r"(?:^|[_\-/])(L|left)(?:[_\-/]|$)", re.IGNORECASE)
+_RIGHT_RE = re.compile(r"(?:^|[_\-/])(R|right)(?:[_\-/]|$)", re.IGNORECASE)
+
+
+def _infer_instance_side_tag(rm: ResolvedMesh, all_instances: list[ResolvedMesh]) -> str:
+    """Infer a crisp Outliner label like 'FL', 'FR', 'RL', 'RR', 'L', 'R', or 'Spare' for repeated meshes."""
+    if len(all_instances) <= 1:
+        return ""
+    hints = list(rm.groups) + [dst for _s, dst in rm.material_overrides] + [rm.part_name, rm.slot_path]
+    # 0. Spare tire / spare wheel mounted on centerline should never be tagged as [R] or [L]
+    if any("spare" in h.lower() for h in (rm.part_name, rm.slot_path, *rm.groups)):
+        return "Spare"
+
+    px, py, _pz = rm.placement_pos
+    centered_x = rm.has_placement_transform and abs(px) < 0.03
+
+    # 1. Explicit corner tokens in groups, material overrides, part name, or slot path
+    if not centered_x:
+        for h in hints:
+            m = _CORNER_RE.search(h)
+            if m:
+                return m.group(1).upper()
+
+    # 2. Combine front/rear cue with left/right cue (BeamNG: +X=Left, -X=Right, -Y=Front, +Y=Rear)
+    side = ""
+    if px > 0.03:
+        side = "L"
+    elif px < -0.03:
+        side = "R"
+    elif not centered_x:
+        for h in hints:
+            if _LEFT_RE.search(h):
+                side = "L"
+                break
+            if _RIGHT_RE.search(h):
+                side = "R"
+                break
+
+    axle = ""
+    if not centered_x:
+        for h in (rm.part_name, rm.slot_path, *rm.groups):
+            if _FRONT_RE.search(h):
+                axle = "F"
+                break
+            if _REAR_RE.search(h):
+                axle = "R"
+                break
+        if not axle:
+            same_part = [inst for inst in all_instances if inst.part_name == rm.part_name]
+            ref_insts = same_part if len(same_part) > 1 else all_instances
+            ys = [inst.placement_pos[1] for inst in ref_insts]
+            if max(ys) - min(ys) > 0.2:
+                if py < -0.05:
+                    axle = "F"
+                elif py > 0.05:
+                    axle = "R"
+
+    if axle and side:
+        return f"{axle}{side}"
+    return side or axle
+
+
+def _create_linked_duplicate(
+    orig_ob,
+    target_coll,
+    orig_slot_links: list[tuple[str, Any]] | None = None,
+    *,
+    obj_name: str = "",
+):
+    """Create a linked-duplicate object sharing ``orig_ob.data`` (Mesh datablock)."""
+    dup = bpy.data.objects.new(name=obj_name or orig_ob.name, object_data=orig_ob.data)
+    target_coll.objects.link(dup)
+    # Restore only the pre-override per-object material slots from before instance 0 was overridden
+    if orig_slot_links:
+        for idx, (link_mode, mat) in enumerate(orig_slot_links):
+            if idx < len(dup.material_slots) and link_mode == "OBJECT":
+                dup.material_slots[idx].link = "OBJECT"
+                dup.material_slots[idx].material = mat
+    return dup
 
 
 def _move_object_to_collection(ob, dst_coll) -> None:
@@ -357,6 +544,13 @@ def _write_report_text_block(
         for mp in res.missing_parts:
             lines.append(f"  - {mp}")
         lines.append("")
+    if res.skipped_unbound_meshes:
+        n_sk = len(res.skipped_unbound_meshes)
+        lines.append(f"{n_sk} flexbodies skipped: no nodes in their groups:")
+        for sm in res.skipped_unbound_meshes:
+            grp_str = ", ".join(sm.groups) if sm.groups else "(none)"
+            lines.append(f"  - {sm.name} (part: {sm.part_name}, groups: {grp_str})")
+        lines.append("")
     if res.other_zip_meshes:
         lines.append(f"Meshes in other vehicle zips ({len(res.other_zip_meshes)}):")
         for om in res.other_zip_meshes:
@@ -401,6 +595,7 @@ def execute_beamng_import(
     spread_out: bool = False,
     beamng_materials: str = "PBR",
     beamng_lights: str = "OFF",
+    beamng_skin: str = "",
     base_dae_settings: ImportSettings | None = None,
     base_cdae_settings: CdaeImportSettings | None = None,
 ) -> tuple[bool, str, list[str], list[str]]:
@@ -457,6 +652,9 @@ def execute_beamng_import(
             common_src_m1 = load_vehicle_source(src.common_path, index_dae_nodes=False)
 
         pbr_mode = beamng_materials == "PBR"
+        m1_skins: dict[str, str] = {}
+        if beamng_skin and beamng_skin not in (_SKIN_FROM_CONFIG_ID, SKIN_NONE_ID, "NONE"):
+            m1_skins["skin"] = beamng_skin.strip()
         groups: list[tuple[list, list]] = []
         total_meshes = 0
         any_ok = False
@@ -466,6 +664,7 @@ def execute_beamng_import(
             pbr_mode=pbr_mode,
             rename_uvs=pbr_mode,
             lights_mode=beamng_lights,
+            active_skins=m1_skins,
         ) as mat_ctx:
             for m in selected:
                 if len(selected) > 1:
@@ -555,19 +754,34 @@ def execute_beamng_import(
 
     warnings.extend(res.warnings)
 
-    # Build lookup of first ResolvedMesh per mesh name (primary beats alternative)
-    mesh_meta: dict[str, ResolvedMesh] = {}
+    # Group all resolved mesh instances by (source_category, mesh_name), keeping
+    # primary instances separate from expression alternatives so repeated meshes
+    # (e.g. left/right wheels, 4x tires, dual beacons) become linked duplicates.
+    own_primary_insts: dict[str, list[ResolvedMesh]] = {}
+    own_alt_insts: dict[str, list[ResolvedMesh]] = {}
+    com_primary_insts: dict[str, list[ResolvedMesh]] = {}
+    com_alt_insts: dict[str, list[ResolvedMesh]] = {}
     for rm in res.meshes:
-        if rm.source_category not in ("own", "common"):
-            continue
-        prev = mesh_meta.get(rm.name)
-        if prev is None or (prev.is_alternative and not rm.is_alternative):
-            mesh_meta[rm.name] = rm
+        if rm.source_category == "own":
+            bucket = own_alt_insts if rm.is_alternative else own_primary_insts
+            bucket.setdefault(rm.name, []).append(rm)
+        elif rm.source_category == "common":
+            bucket = com_alt_insts if rm.is_alternative else com_primary_insts
+            bucket.setdefault(rm.name, []).append(rm)
 
-    own_primary = {nm for nm, rm in mesh_meta.items() if rm.source_category == "own" and not rm.is_alternative}
-    own_alt_expr = {nm for nm, rm in mesh_meta.items() if rm.source_category == "own" and rm.is_alternative}
-    com_primary = {nm for nm, rm in mesh_meta.items() if rm.source_category == "common" and not rm.is_alternative}
-    com_alt_expr = {nm for nm, rm in mesh_meta.items() if rm.source_category == "common" and rm.is_alternative}
+    # In CONFIG_PLUS_HIDDEN mode, keep unbound flexbody variants in Alternatives
+    # instead of dropping them (matches BeamNG variant visibility).
+    if beamng_parts_mode == "CONFIG_PLUS_HIDDEN" and res.skipped_unbound_meshes:
+        for rm in res.skipped_unbound_meshes:
+            if rm.source_category == "own" and rm.name not in own_primary_insts:
+                own_alt_insts.setdefault(rm.name, []).append(rm)
+            elif rm.source_category == "common" and rm.name not in com_primary_insts:
+                com_alt_insts.setdefault(rm.name, []).append(rm)
+
+    own_primary = set(own_primary_insts.keys())
+    own_alt_expr = set(own_alt_insts.keys()) - own_primary
+    com_primary = set(com_primary_insts.keys())
+    com_alt_expr = set(com_alt_insts.keys()) - com_primary
 
     veh_name = ce.vehicle or os.path.splitext(src_bname)[0]
     root_coll = bpy.data.collections.new(f"{veh_name} [{ce.name}]")
@@ -576,7 +790,24 @@ def execute_beamng_import(
     root_coll["beamng_config"] = ce.name
     root_coll["beamng_source_pc"] = ce.path
     root_coll["beamng_source_path"] = src.path
-    root_coll["beamng_api_version"] = "1.6.0"
+    root_coll["beamng_api_version"] = "1.7.0"
+    if res.resolved_vars:
+        try:
+            root_coll["beamng_resolved_vars"] = json.dumps(res.resolved_vars, default=str)
+        except Exception:
+            pass
+    if res.resolved_components:
+        try:
+            root_coll["beamng_resolved_components"] = json.dumps(res.resolved_components, default=str)
+        except Exception:
+            pass
+    if res.nodes:
+        root_coll[JBEAM_NODES_PROP] = serialize_jbeam_nodes(res.nodes)
+        root_coll[JBEAM_NODE_COUNT_PROP] = len(res.nodes)
+        if res.beams:
+            root_coll[JBEAM_BEAMS_PROP] = serialize_jbeam_beams(res.nodes, res.beams)
+            root_coll[JBEAM_BEAM_COUNT_PROP] = len(res.beams)
+        clear_overlay_cache()
 
     sub_cache: dict[str, Any] = {}
     alt_sub_cache: dict[str, Any] = {}
@@ -594,6 +825,13 @@ def execute_beamng_import(
         coll["beamng_config"] = ce.name
         if p_info is not None and any(abs(c) > 1e-6 for c in p_info.node_offset):
             coll["beamng_node_offset"] = list(p_info.node_offset)
+        if p_info is not None and p_info.node_transforms:
+            coll["beamng_node_transforms"] = json.dumps(p_info.node_transforms, sort_keys=True)
+        if p_info is not None and p_info.slot_vars:
+            try:
+                coll["beamng_slot_vars"] = json.dumps(p_info.slot_vars, sort_keys=True, default=str)
+            except Exception:
+                pass
 
     def _get_part_collection(slot_path: str, *, under_needs_placement: bool = False):
         """Return (and lazily create) a per-part collection nested by slot path under root_coll."""
@@ -647,16 +885,108 @@ def execute_beamng_import(
         _set_collection_excluded(context, c, True)
         return c
 
-    def _tag_object(ob, rm: ResolvedMesh | None, source_str: str, fallback_part: str = "") -> None:
+    def _tag_object(
+        ob, rm: ResolvedMesh | None, source_str: str, fallback_part: str = "", dae_name: str = ""
+    ) -> None:
         ob["beamng_part"] = rm.part_name if rm else fallback_part
         ob["beamng_slot_path"] = rm.slot_path if rm else ""
         ob["beamng_config"] = ce.name
         ob["beamng_source"] = source_str
+        if dae_name:
+            ob["beamng_dae_name"] = dae_name
+        elif rm and rm.name:
+            ob["beamng_dae_name"] = rm.name
+        if rm and rm.kind:
+            ob["beamng_kind"] = rm.kind
+        if rm and rm.groups:
+            ob["beamng_groups"] = json.dumps(list(rm.groups))
         if rm and any(abs(c) > 1e-6 for c in rm.node_offset):
             ob["beamng_node_offset"] = list(rm.node_offset)
         if rm and (rm.needs_placement or rm.evaluated_modifiers or rm.modifiers):
             mods_payload = rm.evaluated_modifiers or rm.modifiers
             ob["beamng_modifiers"] = json.dumps(mods_payload, sort_keys=True)
+        if rm and rm.has_placement_transform and rm.kind in ("flex", "prop"):
+            ob["beamng_placed"] = True
+
+    def _place_resolved_instances(
+        orig_obs: list,
+        instances: list[ResolvedMesh],
+        src_tag: str,
+        mat_ctx_cur: BeamngMaterialContext,
+        *,
+        dae_dir: str = "",
+        pbr_active: bool = False,
+        paints_list: list | None = None,
+    ) -> list:
+        """Place 1..N ResolvedMesh instances from imported template object(s) using linked duplicates."""
+        if not orig_obs or not instances:
+            return []
+        # Snapshot world matrices, names, and pre-override object material slots before mutating instance 0
+        orig_worlds = [ob.matrix_world.copy() for ob in orig_obs]
+        orig_names = [ob.name for ob in orig_obs]
+        orig_slot_snapshots = [[(s.link, s.material) for s in ob.material_slots] for ob in orig_obs]
+        is_multi = len(instances) > 1
+        created_dups: list = []
+        for inst_idx, rm in enumerate(instances):
+            is_placed_prop = rm.kind == "prop" and rm.has_placement_transform and rm.prop_rot_mat3 is not None
+            if rm.is_alternative:
+                dst_coll = _get_alternatives_coll()
+            elif rm.kind == "prop" and not is_placed_prop:
+                # Props whose idRef/idX/idY ref nodes are missing stay grouped under Needs placement
+                dst_coll = _get_part_collection(rm.slot_path, under_needs_placement=True)
+            else:
+                dst_coll = _get_part_collection(rm.slot_path, under_needs_placement=False)
+
+            flex_mat = _build_flexbody_matrix(rm) if (rm.kind == "flex" and rm.has_placement_transform) else None
+            side_tag = _infer_instance_side_tag(rm, instances) if is_multi else ""
+
+            for ob_idx, orig_ob in enumerate(orig_obs):
+                true_dae_nm = rm.name or orig_names[ob_idx]
+                desired_name = f"{true_dae_nm} [{side_tag}]" if side_tag else true_dae_nm
+                if inst_idx == 0:
+                    ob = orig_ob
+                    if side_tag:
+                        ob.name = desired_name
+                    _move_object_to_collection(ob, dst_coll)
+                else:
+                    ob = _create_linked_duplicate(
+                        orig_ob, dst_coll, orig_slot_snapshots[ob_idx], obj_name=desired_name
+                    )
+                    created_dups.append(ob)
+                    if pbr_active:
+                        apply_paint_properties_to_object(ob, paints_list or [])
+
+                if flex_mat is not None:
+                    if ob.parent is not None:
+                        ob.parent = None
+                    placed_mat = _apply_flexbody_to_orig(flex_mat, orig_worlds[ob_idx])
+                    ob.matrix_world = placed_mat
+                    ob[ORIG_MATRIX_PROP] = matrix_to_flat16(orig_worlds[ob_idx])
+                    ob[PLACED_MATRIX_PROP] = matrix_to_flat16(placed_mat)
+                    ob[AT_ORIGIN_PROP] = False
+                elif is_placed_prop:
+                    prop_mat = _build_prop_placed_matrix(rm, orig_worlds[ob_idx])
+                    if prop_mat is not None:
+                        if ob.parent is not None:
+                            ob.parent = None
+                        ob.matrix_world = prop_mat
+                        ob[ORIG_MATRIX_PROP] = matrix_to_flat16(orig_worlds[ob_idx])
+                        ob[PLACED_MATRIX_PROP] = matrix_to_flat16(prop_mat)
+                        ob[AT_ORIGIN_PROP] = False
+                    else:
+                        if inst_idx > 0:
+                            ob.matrix_world = orig_worlds[ob_idx]
+                        ob[ORIG_MATRIX_PROP] = matrix_to_flat16(orig_worlds[ob_idx])
+                else:
+                    if inst_idx > 0:
+                        ob.matrix_world = orig_worlds[ob_idx]
+                    ob[ORIG_MATRIX_PROP] = matrix_to_flat16(orig_worlds[ob_idx])
+
+                if rm.material_overrides:
+                    _apply_material_overrides(ob, rm.material_overrides, mat_ctx_cur, dae_dir=dae_dir)
+
+                _tag_object(ob, rm, src_tag, dae_name=true_dae_nm)
+        return created_dups
 
     # Determine which own model files to import
     own_file_map = (
@@ -688,6 +1018,20 @@ def execute_beamng_import(
     pc_paints = list(ce.pc.paints) if ce.pc is not None else []
     glass_fallbacks: list[str] = []
 
+    available_skins = collect_available_skins(src.part_index.parts, common_parts)
+    active_skins = dict(res.active_skins)
+    sk_ovr = beamng_skin.strip() if isinstance(beamng_skin, str) else ""
+    if sk_ovr in (SKIN_NONE_ID, "NONE"):
+        active_skins.pop("skin", None)
+    elif sk_ovr and sk_ovr != _SKIN_FROM_CONFIG_ID:
+        active_skins["skin"] = sk_ovr
+
+    root_coll["beamng_active_skins"] = json.dumps(active_skins, sort_keys=True)
+    root_coll["beamng_available_skins"] = json.dumps(available_skins, sort_keys=True)
+    root_coll["beamng_use_common"] = bool(use_common)
+    root_coll["beamng_materials_mode"] = beamng_materials
+    root_coll["beamng_lights_mode"] = beamng_lights
+
     with BeamngMaterialContext(
         src,
         common_src,
@@ -697,13 +1041,35 @@ def execute_beamng_import(
         resolved_part_names=[p.name for p in res.parts],
         resolved_vars=res.resolved_vars,
         resolved_components=res.resolved_components,
+        active_skins=active_skins,
     ) as mat_ctx:
-        if pbr_mode and not pc_paints and any(ce.default_paint_names):
+        default_paint_names = (
+            res.skin_default_colors
+            if (any(res.skin_default_colors) and active_skins.get("skin") == res.active_skins.get("skin"))
+            else ce.default_paint_names
+        )
+        if not any(default_paint_names):
+            default_paint_names = ce.default_paint_names
+        if pbr_mode and not pc_paints and any(default_paint_names):
             vinfo_obj = src.vehicles.get(ce.vehicle) if ce.vehicle else None
             pc_paints = mat_ctx.resolve_default_paints(
-                ce.default_paint_names,
+                default_paint_names,
                 vehicle_info_paints=vinfo_obj.info_paints if vinfo_obj is not None else None,
             )
+        root_coll["beamng_paints"] = json.dumps(
+            [
+                [
+                    round(p.base_color_srgb[0], 5),
+                    round(p.base_color_srgb[1], 5),
+                    round(p.base_color_srgb[2], 5),
+                    round(p.metallic, 4),
+                    round(p.roughness, 4),
+                    round(p.clearcoat, 4),
+                    round(p.clearcoat_roughness, 4),
+                ]
+                for p in pc_paints[:3]
+            ]
+        )
         for m in own_models_to_import:
             want_here = own_file_map.get(m.path, set()) - imported_own_names
             if beamng_parts_mode == "CONFIG":
@@ -743,27 +1109,31 @@ def execute_beamng_import(
             if pbr_mode:
                 for ob in mesh_obs:
                     apply_paint_properties_to_object(ob, pc_paints)
-            groups_for_spread.append((roots, mesh_obs))
+            context.view_layer.update()
+            model_roots = list(roots)
+            model_all_obs = list(mesh_obs)
+            m_dae_dir = m.path.rsplit("/", 1)[0] if "/" in m.path else ""
 
             for node_nm, obs in by_node.items():
-                rm = mesh_meta.get(node_nm)
+                insts = own_primary_insts.get(node_nm) or own_alt_insts.get(node_nm)
                 src_tag = f"{src_bname}:{m.path}"
-                for ob in obs:
-                    if rm is not None and rm.source_category == "own":
-                        imported_own_names.add(node_nm)
-                        _tag_object(ob, rm, src_tag)
-                        if rm.is_alternative:
-                            _move_object_to_collection(ob, _get_alternatives_coll())
-                        elif rm.needs_placement:
-                            _move_object_to_collection(
-                                ob, _get_part_collection(rm.slot_path, under_needs_placement=True)
-                            )
-                        else:
-                            _move_object_to_collection(
-                                ob, _get_part_collection(rm.slot_path, under_needs_placement=False)
-                            )
-                    elif beamng_parts_mode == "CONFIG_PLUS_HIDDEN":
-                        slot_info = part_slot_lookup.get(node_nm)
+                if insts:
+                    imported_own_names.add(node_nm)
+                    dups = _place_resolved_instances(
+                        obs,
+                        insts,
+                        src_tag,
+                        mat_ctx,
+                        dae_dir=m_dae_dir,
+                        pbr_active=pbr_mode,
+                        paints_list=pc_paints,
+                    )
+                    if dups:
+                        model_roots.extend(dups)
+                        model_all_obs.extend(dups)
+                elif beamng_parts_mode == "CONFIG_PLUS_HIDDEN":
+                    slot_info = part_slot_lookup.get(node_nm)
+                    for ob in obs:
                         if slot_info is not None:
                             p_nm, s_desc = slot_info
                             _tag_object(ob, None, src_tag, fallback_part=p_nm)
@@ -771,8 +1141,17 @@ def execute_beamng_import(
                         else:
                             _tag_object(ob, None, src_tag, fallback_part="")
                             _move_object_to_collection(ob, _get_unreferenced_coll())
-                    else:
-                        _tag_object(ob, rm, src_tag)
+                else:
+                    for ob in obs:
+                        _tag_object(ob, None, src_tag)
+            groups_for_spread.append((model_roots, model_all_obs))
+
+            # Prune leftover childless wrapper Empties (e.g. base00/start01) whose meshes were placed
+            for ob in list(model_coll.objects):
+                if ob.type == "EMPTY" and len(ob.children) == 0 and "beamng_part" not in ob:
+                    model_coll.objects.unlink(ob)
+                    if ob.users == 0:
+                        bpy.data.objects.remove(ob)
 
             # Remove empty model sub-collection once meshes are filed into part collections
             if len(model_coll.objects) == 0 and len(model_coll.children) == 0:
@@ -780,7 +1159,7 @@ def execute_beamng_import(
                 bpy.data.collections.remove(model_coll)
                 sub_cache.pop(model_stem, None)
 
-        # Import common.zip meshes referenced by the config (Phase 1 -> Needs placement / Alternatives)
+        # Import common.zip meshes referenced by the config (1.7 places flexbodies; 1.8 places props)
         if common_src is not None and (com_primary or com_alt_expr):
             com_file_map = (
                 common_src.cdae_files_for_meshes(com_primary | com_alt_expr)
@@ -792,13 +1171,14 @@ def execute_beamng_import(
                 want_here = com_file_map[com_entry] - imported_common_names
                 if not want_here:
                     continue
-                np_coll = _get_needs_placement_coll()
+                tmp_coll = bpy.data.collections.new("_beamng_common_tmp")
+                root_coll.children.link(tmp_coll)
                 err_before = len(errors)
                 ok, mesh_obs, by_node, roots = _import_single_model_from_source(
                     context,
                     common_src,
                     com_entry,
-                    np_coll,
+                    tmp_coll,
                     cdae_mode=cdae_mode,
                     node_filter=want_here,
                     base_dae_settings=base_dae_settings,
@@ -812,25 +1192,49 @@ def execute_beamng_import(
                     priority_warnings.append(
                         f"Could not import {com_entry} ({len(want_here)} mesh(es)): {reason}"
                     )
+                    if len(tmp_coll.objects) == 0 and len(tmp_coll.children) == 0:
+                        root_coll.children.unlink(tmp_coll)
+                        bpy.data.collections.remove(tmp_coll)
                     continue
                 if pbr_mode:
                     for ob in mesh_obs:
                         apply_paint_properties_to_object(ob, pc_paints)
+                context.view_layer.update()
+                com_dae_dir = com_entry.rsplit("/", 1)[0] if "/" in com_entry else ""
                 for node_nm, obs in by_node.items():
-                    rm = mesh_meta.get(node_nm)
+                    insts = com_primary_insts.get(node_nm) or com_alt_insts.get(node_nm)
                     src_tag = f"{com_bname}:{com_entry}"
-                    if rm is not None:
+                    if insts:
                         imported_common_names.add(node_nm)
-                    for ob in obs:
-                        _tag_object(ob, rm, src_tag)
-                        if rm is not None and rm.is_alternative:
-                            _move_object_to_collection(ob, _get_alternatives_coll())
-                        elif rm is not None:
-                            _move_object_to_collection(
-                                ob, _get_part_collection(rm.slot_path, under_needs_placement=True)
-                            )
-                        else:
+                        _place_resolved_instances(
+                            obs,
+                            insts,
+                            src_tag,
+                            mat_ctx,
+                            dae_dir=com_dae_dir,
+                            pbr_active=pbr_mode,
+                            paints_list=pc_paints,
+                        )
+                    else:
+                        np_coll = _get_needs_placement_coll()
+                        for ob in obs:
+                            _tag_object(ob, None, src_tag)
                             _move_object_to_collection(ob, np_coll)
+                # Remove childless wrapper Empties and temporary staging collection
+                for ob in list(tmp_coll.objects):
+                    if ob.type == "EMPTY" and len(ob.children) == 0 and "beamng_part" not in ob:
+                        tmp_coll.objects.unlink(ob)
+                        if ob.users == 0:
+                            bpy.data.objects.remove(ob)
+                if len(tmp_coll.objects) == 0 and len(tmp_coll.children) == 0:
+                    root_coll.children.unlink(tmp_coll)
+                    bpy.data.collections.remove(tmp_coll)
+                else:
+                    np_coll = _get_needs_placement_coll()
+                    for ob in list(tmp_coll.objects):
+                        _move_object_to_collection(ob, np_coll)
+                    root_coll.children.unlink(tmp_coll)
+                    bpy.data.collections.remove(tmp_coll)
 
         warnings.extend(mat_ctx.warnings)
         miss_warn = mat_ctx.format_missing_textures_warning()
@@ -869,6 +1273,8 @@ def execute_beamng_import(
         errors.append(f"{veh_name} {ce.name}: no matching meshes found in selected model(s)")
         return False, "", warnings, errors
 
+    sync_skin_ui_from_collection(context.scene, root_coll)
+
     _write_report_text_block(
         veh_name,
         ce.name,
@@ -886,6 +1292,11 @@ def execute_beamng_import(
         f"({len(imported_own_names)} {src_bname}, {len(imported_common_names)} common.zip), "
         f"{total_missing} missing"
     )
+    if res.skipped_unbound_meshes:
+        if beamng_parts_mode == "CONFIG_PLUS_HIDDEN":
+            summary += f", {len(res.skipped_unbound_meshes)} unbound flexbodies in Alternatives"
+        else:
+            summary += f", {len(res.skipped_unbound_meshes)} flexbodies skipped: no nodes in their groups"
     if res.other_zip_meshes:
         summary += f", {len(res.other_zip_meshes)} in other vehicle zip(s)"
     return True, summary, warnings, errors
@@ -964,6 +1375,21 @@ def _get_config_items(self, context):
             items.append((ce.path, ce.name, tip))
     _ENUM_CONFIGS_CACHE = items
     return _ENUM_CONFIGS_CACHE
+
+
+def _get_skin_items(self, context):
+    global _ENUM_SKINS_CACHE
+    items: list[tuple[str, str, str]] = [
+        (_SKIN_FROM_CONFIG_ID, "(From config)", "Use whatever livery skin the selected .pc config specifies"),
+        (SKIN_NONE_ID, "Normal Color (No Skin)", "Import base paint with no livery skin"),
+    ]
+    if self.filepath and os.path.exists(self.filepath):
+        src = load_vehicle_source(self.filepath, index_dae_nodes=False)
+        avail = collect_available_skins(src.part_index.parts)
+        for val, lbl, pname in avail.get("skin", ()):
+            items.append((val, lbl, f"{pname} (.skin.{val})"))
+    _ENUM_SKINS_CACHE = items
+    return _ENUM_SKINS_CACHE
 
 
 def _update_model_ticks_for_config(op) -> None:
@@ -1138,6 +1564,11 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
         ),
         default="OFF",
     )
+    skin_override: EnumProperty(
+        name="Skin",
+        description="Override the livery skin on import (can also be switched live afterwards in Shader Editor / Tool panel)",
+        items=_get_skin_items,
+    )
     models: CollectionProperty(type=BeamNGModelItem)
     active_model_index: IntProperty(default=0)
     common_status: StringProperty(default="", options={"HIDDEN"})
@@ -1170,6 +1601,7 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
             "spread_out": bool(self.spread_out),
             "materials_mode": self.materials_mode,
             "lights_mode": self.lights_mode,
+            "skin_override": self.skin_override,
             "selected_models": [it.path for it in self.models if it.selected],
         }
         try:
@@ -1238,6 +1670,11 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
                 self.materials_mode = saved["materials_mode"]
             if saved.get("lights_mode") in ("OFF", "ON"):
                 self.lights_mode = saved["lights_mode"]
+            valid_skins = {it[0] for it in _get_skin_items(self, context)}
+            if saved.get("skin_override") in valid_skins:
+                self.skin_override = saved["skin_override"]
+            else:
+                self.skin_override = _SKIN_FROM_CONFIG_ID
         finally:
             _SUPPRESS_PICKER_UPDATES = False
 
@@ -1272,7 +1709,7 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
             row = layout.row()
             row.prop(self, "parts_mode", expand=True)
             layout.label(
-                text="Experimental: parts with jbeam placement are grouped under 'Needs placement'",
+                text="Flexbodies are placed from jbeam; props stay under 'Needs placement'",
                 icon="INFO",
             )
 
@@ -1302,6 +1739,7 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
         row = layout.row(align=True)
         row.prop(self, "materials_mode")
         row.prop(self, "lights_mode")
+        layout.prop(self, "skin_override")
         layout.prop(self, "spread_out")
 
     def execute(self, context):
@@ -1344,6 +1782,7 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
                 spread_out=bool(self.spread_out),
                 beamng_materials=self.materials_mode,
                 beamng_lights=self.lights_mode,
+                beamng_skin="" if self.skin_override == _SKIN_FROM_CONFIG_ID else self.skin_override,
                 base_dae_settings=base_dae,
                 base_cdae_settings=base_cdae,
             )
@@ -1418,7 +1857,6 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
             self.report({"ERROR"}, f"Part '{self.part_name}' not found")
             return {"CANCELLED"}
 
-        mesh_names = {m.mesh for m in part.meshes if not m.is_expr and m.mesh}
         parent_coll = bpy.data.collections.get(self.parent_collection) if self.parent_collection else None
         if parent_coll is None:
             alc = context.view_layer.active_layer_collection
@@ -1432,11 +1870,218 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
         part_coll["beamng_source_pc"] = self.source_pc
         part_coll["beamng_config"] = self.config_name
 
+        from .expr import eval_bool_expr, eval_mesh_expr
+        from .resolve import (
+            _eval_group_names,
+            _eval_node_transform_opts,
+            _evaluate_modifiers,
+            _merge_node_transform_opts,
+            _parse_material_overrides,
+            apply_node_transforms_pure,
+            dedup_part_slots,
+            merge_part_components,
+        )
+
+        # Locate the ancestor vehicle root collection to inherit resolved vars & components
+        def _find_vehicle_root(start_coll):
+            if start_coll is None:
+                return None
+            if start_coll.get("beamng_vehicle"):
+                return start_coll
+            parent_map: dict[Any, Any] = {}
+            stack = [context.scene.collection]
+            while stack:
+                cur = stack.pop()
+                for ch in cur.children:
+                    parent_map[ch] = cur
+                    stack.append(ch)
+            cur = start_coll
+            while cur is not None:
+                if cur.get("beamng_vehicle"):
+                    return cur
+                cur = parent_map.get(cur)
+            return None
+
+        veh_root = _find_vehicle_root(parent_coll)
+        part_vars: dict[str, Any] = {}
+        part_components: dict[str, Any] = {}
+        if veh_root is not None:
+            raw_rv = veh_root.get("beamng_resolved_vars")
+            if isinstance(raw_rv, str) and raw_rv:
+                try:
+                    loaded_rv = json.loads(raw_rv)
+                    if isinstance(loaded_rv, dict):
+                        part_vars.update(loaded_rv)
+                except Exception:
+                    pass
+            raw_rc = veh_root.get("beamng_resolved_components")
+            if isinstance(raw_rc, str) and raw_rc:
+                try:
+                    loaded_rc = json.loads(raw_rc)
+                    if isinstance(loaded_rc, dict):
+                        part_components.update(loaded_rc)
+                except Exception:
+                    pass
+        elif self.config_name:
+            # Standalone import_part without an imported vehicle root: fall back to .pc vars if available
+            ce_match = next((c for c in src.all_configs if c.name == self.config_name and c.pc is not None), None)
+            if ce_match is not None and ce_match.pc is not None:
+                part_vars.update(ce_match.pc.vars)
+
+        # Apply part's own variable defaults without clobbering vehicle/.pc overrides
+        for vd in part.variables:
+            if vd.default is not None and vd.name not in part_vars:
+                part_vars[vd.name] = vd.default
+        if part.components:
+            merge_part_components(part_components, part.components)
+
+        # Inherit parent collection's slot-scoped variables and node transforms
+        slot_vars_cur: dict[str, Any] = {}
+        parent_sv_json = parent_coll.get("beamng_slot_vars") if parent_coll is not None else None
+        if isinstance(parent_sv_json, str) and parent_sv_json:
+            try:
+                loaded_sv = json.loads(parent_sv_json)
+                if isinstance(loaded_sv, dict):
+                    slot_vars_cur.update(loaded_sv)
+            except Exception:
+                pass
+
+        base_nt_opts: dict[str, Any] = {}
+        parent_nt_json = parent_coll.get("beamng_node_transforms") if parent_coll is not None else None
+        if isinstance(parent_nt_json, str) and parent_nt_json:
+            try:
+                parsed_nt = json.loads(parent_nt_json)
+                if isinstance(parsed_nt, dict):
+                    base_nt_opts = parsed_nt
+            except Exception:
+                base_nt_opts = {}
+        if not base_nt_opts:
+            parent_off_raw = parent_coll.get("beamng_node_offset") if parent_coll is not None else None
+            if parent_off_raw is not None and len(parent_off_raw) >= 3:
+                base_nt_opts["nodeOffset"] = {
+                    "x": float(parent_off_raw[0]),
+                    "y": float(parent_off_raw[1]),
+                    "z": float(parent_off_raw[2]),
+                }
+
+        # Look up the parent part's slot definition for slot_path and merge its modifiers (nodeOffset/nodeMove/variables)
+        segs = [s for s in (self.slot_path or "").split("/") if s]
+        target_slot_name = segs[-1] if segs else ""
+        parent_part_name = str(parent_coll.get("beamng_part_name") or "") if parent_coll is not None else ""
+        if target_slot_name and parent_part_name:
+            parent_part = src.part_index.parts.get(parent_part_name)
+            if parent_part is None and common_src is not None:
+                parent_part = common_src.part_index.parts.get(parent_part_name)
+            if parent_part is not None:
+                deduped_slots, _ = dedup_part_slots(parent_part.slots)
+                for sdef in deduped_slots:
+                    if sdef.name == target_slot_name and isinstance(sdef.modifiers, dict):
+                        raw_sv = sdef.modifiers.get("variables")
+                        if isinstance(raw_sv, dict) and raw_sv:
+                            slot_vars_cur.update(raw_sv)
+                        base_nt_opts = _merge_node_transform_opts(base_nt_opts, sdef.modifiers)
+                        break
+
+        if slot_vars_cur:
+            part_vars.update(slot_vars_cur)
+            try:
+                part_coll["beamng_slot_vars"] = json.dumps(slot_vars_cur, sort_keys=True, default=str)
+            except Exception:
+                pass
+        if base_nt_opts:
+            try:
+                part_coll["beamng_node_transforms"] = json.dumps(base_nt_opts, sort_keys=True)
+            except Exception:
+                pass
+
+        known_meshes = (src.all_cdae_mesh_names() if cdae_mode else src.all_dae_mesh_names()) | (
+            (common_src.all_cdae_mesh_names() if cdae_mode else common_src.all_dae_mesh_names())
+            if common_src is not None
+            else set()
+        )
+
+        # Resolve part-level meshes with placement transforms, linked duplicates, groups, $= exprs, and materialOverride
+        part_mesh_insts: dict[str, list[ResolvedMesh]] = {}
+        warnings: list[str] = []
+        errors: list[str] = []
+        for mref in part.meshes:
+            if not mref.mesh:
+                continue
+            if isinstance(mref.modifiers, dict) and "disable" in mref.modifiers:
+                if eval_bool_expr(mref.modifiers.get("disable"), part_vars, part_components):
+                    continue
+            eval_mods = _evaluate_modifiers(mref.modifiers, part_vars, part_components, warnings)
+            merged_nt = _merge_node_transform_opts(base_nt_opts, mref.modifiers) if mref.modifiers else base_nt_opts
+            m_rots, m_offs, m_moves, _ign = _eval_node_transform_opts(
+                merged_nt, part_vars, part_components, warnings
+            )
+            raw_pos = eval_mods.get("pos") if isinstance(eval_mods.get("pos"), dict) else None
+            raw_rot = eval_mods.get("rot") if isinstance(eval_mods.get("rot"), dict) else None
+            raw_scale = eval_mods.get("scale") if isinstance(eval_mods.get("scale"), dict) else None
+            px0 = float(raw_pos.get("x", 0.0)) if raw_pos else 0.0
+            py0 = float(raw_pos.get("y", 0.0)) if raw_pos else 0.0
+            pz0 = float(raw_pos.get("z", 0.0)) if raw_pos else 0.0
+            rx0 = float(raw_rot.get("x", 0.0)) if raw_rot else 0.0
+            ry0 = float(raw_rot.get("y", 0.0)) if raw_rot else 0.0
+            rz0 = float(raw_rot.get("z", 0.0)) if raw_rot else 0.0
+            sx0 = float(raw_scale.get("x", 1.0)) if raw_scale else 1.0
+            sy0 = float(raw_scale.get("y", 1.0)) if raw_scale else 1.0
+            sz0 = float(raw_scale.get("z", 1.0)) if raw_scale else 1.0
+            if mref.kind == "flex":
+                f_pos, f_rot = apply_node_transforms_pure(
+                    px0, py0, pz0, rx0, ry0, rz0,
+                    node_rotates=m_rots, node_offsets=m_offs, node_moves=m_moves,
+                )
+                f_scale = (sx0, sy0, sz0)
+                has_xf = (
+                    any(abs(c) > 1e-6 for c in f_pos)
+                    or any(abs(c) > 1e-6 for c in f_rot)
+                    or any(abs(c - 1.0) > 1e-6 for c in f_scale)
+                )
+            else:
+                f_pos, f_rot, f_scale, has_xf = (px0, py0, pz0), (rx0, ry0, rz0), (sx0, sy0, sz0), False
+
+            mat_overrides = _parse_material_overrides(
+                mref.modifiers.get("materialOverride") if isinstance(mref.modifiers, dict) else None,
+                part_vars,
+                part_components,
+            )
+            raw_grps = mref.raw_row.get("[group]:") if isinstance(mref.raw_row, dict) else None
+            m_groups = _eval_group_names(raw_grps, part_vars, part_components)
+
+            if mref.is_expr:
+                cands, is_multi, expr_warns = eval_mesh_expr(
+                    mref.mesh, part_vars, part_components, known_meshes
+                )
+                warnings.extend(expr_warns)
+                resolved_names = cands[:1] if (is_multi and cands) else cands
+            else:
+                resolved_names = [mref.mesh]
+
+            for resolved_nm in resolved_names:
+                rm_item = ResolvedMesh(
+                    name=resolved_nm,
+                    kind=mref.kind,
+                    part_name=part.name,
+                    slot_path=self.slot_path or "/",
+                    slot_description="",
+                    modifiers=mref.modifiers,
+                    evaluated_modifiers=eval_mods,
+                    placement_pos=f_pos,
+                    placement_rot_deg=f_rot,
+                    placement_scale=f_scale,
+                    has_placement_transform=has_xf,
+                    material_overrides=mat_overrides,
+                    groups=m_groups,
+                    from_expression=mref.is_expr,
+                    raw_expression=mref.mesh if mref.is_expr else "",
+                )
+                part_mesh_insts.setdefault(resolved_nm, []).append(rm_item)
+
+        mesh_names = set(part_mesh_insts.keys())
         if not mesh_names:
             return {"FINISHED"}
 
-        warnings: list[str] = []
-        errors: list[str] = []
         pbr_mode = self.beamng_materials == "PBR"
         with BeamngMaterialContext(
             src,
@@ -1473,14 +2118,68 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
                         if pbr_mode:
                             for ob in _obs:
                                 apply_paint_properties_to_object(ob, [])
+                        context.view_layer.update()
                         src_tag = f"{os.path.basename(cur_src.path)}:{entry_path}"
+                        cur_dae_dir = entry_path.rsplit("/", 1)[0] if "/" in entry_path else ""
                         for nm, obs in by_node.items():
                             imported_names.add(nm)
-                            for ob in obs:
-                                ob["beamng_part"] = part.name
-                                ob["beamng_slot_path"] = self.slot_path or "/"
-                                ob["beamng_config"] = self.config_name
-                                ob["beamng_source"] = src_tag
+                            insts = part_mesh_insts.get(nm) or []
+                            if not insts:
+                                for ob in obs:
+                                    ob["beamng_part"] = part.name
+                                    ob["beamng_slot_path"] = self.slot_path or "/"
+                                    ob["beamng_config"] = self.config_name
+                                    ob["beamng_source"] = src_tag
+                                continue
+                            orig_worlds = [ob.matrix_world.copy() for ob in obs]
+                            orig_names = [ob.name for ob in obs]
+                            orig_slot_snaps = [[(s.link, s.material) for s in ob.material_slots] for ob in obs]
+                            is_multi_p = len(insts) > 1
+                            for inst_idx, rm in enumerate(insts):
+                                flex_mat = (
+                                    _build_flexbody_matrix(rm)
+                                    if (rm.kind == "flex" and rm.has_placement_transform)
+                                    else None
+                                )
+                                side_tag = _infer_instance_side_tag(rm, insts) if is_multi_p else ""
+                                for ob_idx, orig_ob in enumerate(obs):
+                                    true_dae_nm = rm.name or nm or orig_names[ob_idx]
+                                    desired_name = f"{true_dae_nm} [{side_tag}]" if side_tag else true_dae_nm
+                                    if inst_idx == 0:
+                                        ob = orig_ob
+                                        if side_tag:
+                                            ob.name = desired_name
+                                    else:
+                                        ob = _create_linked_duplicate(
+                                            orig_ob, part_coll, orig_slot_snaps[ob_idx], obj_name=desired_name
+                                        )
+                                        if pbr_mode:
+                                            apply_paint_properties_to_object(ob, [])
+                                    if flex_mat is not None:
+                                        if ob.parent is not None:
+                                            ob.parent = None
+                                        placed_mat = _apply_flexbody_to_orig(flex_mat, orig_worlds[ob_idx])
+                                        ob.matrix_world = placed_mat
+                                        ob[ORIG_MATRIX_PROP] = matrix_to_flat16(orig_worlds[ob_idx])
+                                        ob[PLACED_MATRIX_PROP] = matrix_to_flat16(placed_mat)
+                                        ob[AT_ORIGIN_PROP] = False
+                                        ob["beamng_placed"] = True
+                                    else:
+                                        if inst_idx > 0:
+                                            ob.matrix_world = orig_worlds[ob_idx]
+                                        ob[ORIG_MATRIX_PROP] = matrix_to_flat16(orig_worlds[ob_idx])
+                                    if rm.material_overrides:
+                                        _apply_material_overrides(
+                                            ob, rm.material_overrides, mat_ctx, dae_dir=cur_dae_dir
+                                        )
+                                    ob["beamng_part"] = part.name
+                                    ob["beamng_slot_path"] = self.slot_path or "/"
+                                    ob["beamng_config"] = self.config_name
+                                    ob["beamng_source"] = src_tag
+                                    ob["beamng_dae_name"] = true_dae_nm
+                                    ob["beamng_kind"] = rm.kind
+                                    if rm.groups:
+                                        ob["beamng_groups"] = json.dumps(list(rm.groups))
 
         from ..collada_utils import report_capped
 

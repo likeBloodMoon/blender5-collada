@@ -653,10 +653,10 @@ class GeometryMixin:
         sel_vcounts = loop_totals[poly_mask]
         is_triangulated = bool((sel_vcounts == 3).all())
 
-        if len(ob.material_slots) > material_index:
-            ma = ob.material_slots[material_index].material
-        elif len(mesh.materials) > material_index:
+        if len(mesh.materials) > material_index and mesh.materials[material_index] is not None:
             ma = mesh.materials[material_index]
+        elif len(ob.material_slots) > material_index:
+            ma = ob.material_slots[material_index].material
         else:
             ma = None
         prim_tag = "triangles" if is_triangulated else "polylist"

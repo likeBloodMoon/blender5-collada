@@ -13,7 +13,9 @@ from __future__ import annotations
 from .expr import eval_mesh_expr, eval_modifier_expr, extract_string_literals
 from .lenient_json import JbeamError, parse
 from .parts import (
+    BeamDef,
     MeshRef,
+    NodeDef,
     PartDef,
     PartIndex,
     SlotDef,
@@ -24,11 +26,15 @@ from .parts import (
 )
 from .resolve import (
     PcConfig,
+    ResolvedBeam,
     ResolvedConfig,
     ResolvedMesh,
+    ResolvedNode,
     ResolvedPart,
+    apply_node_transforms_pure,
     choose_default_config,
     choose_main_part,
+    collect_available_skins,
     merge_part_components,
     parse_pc,
     resolve_config,
@@ -45,22 +51,28 @@ from .source import (
 )
 
 __all__ = [
+    "BeamDef",
     "ConfigEntry",
     "JbeamError",
     "MeshRef",
     "ModelFileEntry",
+    "NodeDef",
     "PartDef",
     "PartIndex",
     "PcConfig",
+    "ResolvedBeam",
     "ResolvedConfig",
     "ResolvedMesh",
+    "ResolvedNode",
     "ResolvedPart",
     "SlotDef",
     "VarDef",
     "VehicleInfo",
     "VehicleSource",
+    "apply_node_transforms_pure",
     "choose_default_config",
     "choose_main_part",
+    "collect_available_skins",
     "clear_source_cache",
     "dedup_part_slots",
     "eval_mesh_expr",
