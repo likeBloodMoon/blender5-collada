@@ -120,6 +120,8 @@ jobs:
           python3 tests/test_v170_qa_fixes.py
           python3 tests/test_v170_template_variants.py
           python3 tests/test_v170_bugtest_fixes.py
+          python3 tests/test_v180_issues.py
+          python3 tests/test_v180_props.py
           python3 tests/test_beamng_parse.py
           python3 tests/test_beamng_resolve.py
           python3 tests/test_beamng_materials_51.py

@@ -32,11 +32,21 @@ from .overlay import (
     JBEAM_NODE_COUNT_PROP,
     JBEAM_NODES_PROP,
     clear_overlay_cache,
+    deserialize_jbeam_nodes,
     serialize_jbeam_beams,
     serialize_jbeam_nodes,
 )
 from .pbr_nodes import DEFAULT_GLASS_OPACITY, apply_paint_properties_to_object
-from .resolve import ResolvedConfig, ResolvedMesh, collect_available_skins, resolve_config
+from .resolve import (
+    ResolvedConfig,
+    ResolvedLight,
+    ResolvedMesh,
+    ResolvedNode,
+    apply_node_transforms_pure,
+    collect_available_skins,
+    compute_prop_placement_pure,
+    resolve_config,
+)
 from .skins_ui import SKIN_NONE_ID, sync_skin_ui_from_collection
 from .tools_ui import (
     AT_ORIGIN_PROP,
@@ -83,9 +93,9 @@ def _set_collection_excluded(context, coll, exclude: bool = True) -> None:
 
 _PLACEMENT_LIMIT = 1.0e6  # metres / degrees / scale factor; anything beyond is a broken JBeam value
 
-# Prop rest-pose placement is 1.8 scope (ROADMAP.md); keep disabled for 1.7 so props stay at their
-# .dae position under "Needs placement" instead of stacking in-place-modelled props on idRef.
-PLACE_PROPS = False
+# Prop rest-pose placement enabled for 1.8: explicit baseTranslation/baseTranslationGlobal*/baseRotationGlobal
+# props use the JBeam frame; in-place .dae props preserve their baked position/rotation + node transforms.
+PLACE_PROPS = True
 
 
 def _placement_problem(rm: ResolvedMesh) -> str:
@@ -136,20 +146,121 @@ def _apply_flexbody_to_orig(flex_mat: Matrix, orig_world: Matrix) -> Matrix:
     return flex_mat @ orig_world
 
 
-def _build_prop_placed_matrix(rm: ResolvedMesh, orig_world: Matrix) -> Matrix | None:
+def _build_prop_placed_matrix(
+    rm: ResolvedMesh, orig_world: Matrix, warnings: list[str] | None = None
+) -> Matrix | None:
     """Build the 4x4 BeamNG prop rest-pose world matrix, preserving the .dae node's unit scale."""
     r9 = rm.prop_rot_mat3
     if r9 is None or len(r9) != 9:
         return None
-    _ol, _or, orig_scl = orig_world.decompose()
-    rot4 = Matrix((
-        (r9[0], r9[1], r9[2], 0.0),
-        (r9[3], r9[4], r9[5], 0.0),
-        (r9[6], r9[7], r9[8], 0.0),
-        (0.0, 0.0, 0.0, 1.0),
-    ))
+    pl = rm.prop_placement
+    for v in (*rm.placement_pos, *r9):
+        if not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > _PLACEMENT_LIMIT:
+            if warnings is not None:
+                warnings.append(
+                    f"Prop '{rm.name}' in part '{rm.part_name}' has an invalid placement value {v!r}; "
+                    "placement skipped, mesh left at its .dae position"
+                )
+            return None
+
+    orig_loc, orig_rot, orig_scl = orig_world.decompose()
+
+    # Position: explicit baseTranslation/baseTranslationGlobal* overrides .dae position;
+    # in-place props keep baked .dae translation plus part node transforms & rest delta.
+    if pl is None or pl.has_explicit_pos:
+        pos = Vector(rm.placement_pos)
+    else:
+        t_pos, _ = apply_node_transforms_pure(
+            orig_loc.x,
+            orig_loc.y,
+            orig_loc.z,
+            node_rotates=pl.node_rotates,
+            node_offsets=pl.node_offsets,
+            node_moves=pl.node_moves,
+        )
+        pos = Vector((
+            t_pos[0] + pl.delta_pos[0],
+            t_pos[1] + pl.delta_pos[1],
+            t_pos[2] + pl.delta_pos[2],
+        ))
+
+    # Rotation: explicit baseRotationGlobal / translated prop uses r_base directly;
+    # in-place props keep baked .dae rotation (plus nodeRotate* and rest dynamic rotation).
+    if pl is None or pl.has_explicit_rot:
+        rot4 = Matrix((
+            (r9[0], r9[1], r9[2], 0.0),
+            (r9[3], r9[4], r9[5], 0.0),
+            (r9[6], r9[7], r9[8], 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        ))
+    else:
+        rot4 = orig_rot.to_matrix().to_4x4()
+        if pl.node_rotates:
+            _, nt_rot_deg = apply_node_transforms_pure(
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, node_rotates=pl.node_rotates
+            )
+            nt_r4 = Euler(
+                (math.radians(nt_rot_deg[0]), math.radians(nt_rot_deg[1]), math.radians(nt_rot_deg[2])),
+                "ZXY",
+            ).to_matrix().to_4x4()
+            rot4 = nt_r4 @ rot4
+        dr9 = pl.dyn_rot_mat3
+        if dr9 is not None and len(dr9) == 9:
+            dr4 = Matrix((
+                (dr9[0], dr9[1], dr9[2], 0.0),
+                (dr9[3], dr9[4], dr9[5], 0.0),
+                (dr9[6], dr9[7], dr9[8], 0.0),
+                (0.0, 0.0, 0.0, 1.0),
+            ))
+            rot4 = rot4 @ dr4
+
     scl4 = Matrix.Diagonal((orig_scl.x, orig_scl.y, orig_scl.z, 1.0))
-    return Matrix.Translation(rm.placement_pos) @ rot4 @ scl4
+    return Matrix.Translation(pos) @ rot4 @ scl4
+
+
+def _create_beamng_light_objects(
+    root_coll,
+    lights: list[ResolvedLight],
+) -> int:
+    """Create optional Blender Spot/Point lights for JBeam SPOTLIGHT/POINTLIGHT props."""
+    if not lights:
+        return 0
+    lights_coll = bpy.data.collections.new("Lights")
+    root_coll.children.link(lights_coll)
+    spot_align = Matrix.Rotation(math.radians(90.0), 4, "X")  # BeamNG +Y -> Blender -Z
+    created = 0
+    for idx, rl in enumerate(lights):
+        r9 = rl.rot_mat3
+        if len(r9) != 9 or any(not math.isfinite(v) for v in (*rl.pos, *r9)):
+            continue
+        label = f"{rl.part_name}_{rl.func or rl.kind.lower()}_{idx}"
+        la = bpy.data.lights.new(name=label, type=rl.kind)
+        la.color = rl.color
+        la.energy = max(rl.brightness * 50.0, 1.0)
+        la.use_shadow = rl.cast_shadows
+        if rl.kind == "SPOT":
+            outer = max(1.0, min(179.0, rl.outer_angle_deg))
+            inner = max(0.0, min(outer, rl.inner_angle_deg))
+            la.spot_size = math.radians(outer)
+            la.spot_blend = max(0.0, min(1.0, 1.0 - (inner / outer)))
+        ob = bpy.data.objects.new(name=label, object_data=la)
+        lights_coll.objects.link(ob)
+        rot4 = Matrix((
+            (r9[0], r9[1], r9[2], 0.0),
+            (r9[3], r9[4], r9[5], 0.0),
+            (r9[6], r9[7], r9[8], 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        ))
+        if rl.kind == "SPOT":
+            rot4 = rot4 @ spot_align
+        ob.matrix_world = Matrix.Translation(rl.pos) @ rot4
+        ob["beamng_part"] = rl.part_name
+        ob["beamng_slot_path"] = rl.slot_path
+        ob["beamng_kind"] = "light"
+        if rl.func:
+            ob["beamng_func"] = rl.func
+        created += 1
+    return created
 
 
 def _material_name_matches(mat_name: str, target_name: str) -> bool:
@@ -623,6 +734,7 @@ def execute_beamng_import(
     beamng_materials: str = "PBR",
     beamng_lights: str = "OFF",
     beamng_skin: str = "",
+    beamng_import_lights: bool = False,
     base_dae_settings: ImportSettings | None = None,
     base_cdae_settings: CdaeImportSettings | None = None,
 ) -> tuple[bool, str, list[str], list[str]]:
@@ -817,7 +929,7 @@ def execute_beamng_import(
     root_coll["beamng_config"] = ce.name
     root_coll["beamng_source_pc"] = ce.path
     root_coll["beamng_source_path"] = src.path
-    root_coll["beamng_api_version"] = "1.7.0"
+    root_coll["beamng_api_version"] = "1.8.0"
     if res.resolved_vars:
         try:
             root_coll["beamng_resolved_vars"] = json.dumps(res.resolved_vars, default=str)
@@ -999,7 +1111,7 @@ def execute_beamng_import(
                     ob[PLACED_MATRIX_PROP] = matrix_to_flat16(placed_mat)
                     ob[AT_ORIGIN_PROP] = False
                 elif is_placed_prop:
-                    prop_mat = _build_prop_placed_matrix(rm, orig_worlds[ob_idx])
+                    prop_mat = _build_prop_placed_matrix(rm, orig_worlds[ob_idx], warnings)
                     if prop_mat is not None:
                         if ob.parent is not None:
                             ob.parent = None
@@ -1307,6 +1419,8 @@ def execute_beamng_import(
         errors.append(f"{veh_name} {ce.name}: no matching meshes found in selected model(s)")
         return False, "", warnings, errors
 
+    lights_created = _create_beamng_light_objects(root_coll, res.lights) if beamng_import_lights else 0
+
     sync_skin_ui_from_collection(context.scene, root_coll)
 
     _write_report_text_block(
@@ -1326,6 +1440,8 @@ def execute_beamng_import(
         f"({len(imported_own_names)} {src_bname}, {len(imported_common_names)} common.zip), "
         f"{total_missing} missing"
     )
+    if lights_created:
+        summary += f", {lights_created} light(s)"
     if res.skipped_unbound_meshes:
         if beamng_parts_mode == "CONFIG_PLUS_HIDDEN":
             summary += f", {len(res.skipped_unbound_meshes)} unbound flexbodies in Alternatives"
@@ -1535,6 +1651,12 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
     sharp_edges_from_normals: BoolProperty(default=False, options={"HIDDEN"})
     sharp_angle_threshold: bpy.props.FloatProperty(default=math.radians(1.0), options={"HIDDEN"})
     double_sided_faces: StringProperty(default="KEEP", options={"HIDDEN"})
+    fix_orientation: BoolProperty(default=False, options={"HIDDEN"})
+    find_chains: BoolProperty(default=False, options={"HIDDEN"})
+    auto_connect: BoolProperty(default=False, options={"HIDDEN"})
+    min_chain_length: IntProperty(default=0, min=0, options={"HIDDEN"})
+    keep_bind_info: BoolProperty(default=False, options={"HIDDEN"})
+    legacy_decomposed_order: BoolProperty(default=False, options={"HIDDEN"})
     cdae_lod_mode: StringProperty(default="HIGHEST", options={"HIDDEN"})
     cdae_import_collision: BoolProperty(default=False, options={"HIDDEN"})
     cdae_normals_mode: StringProperty(default="EXACT", options={"HIDDEN"})
@@ -1602,6 +1724,11 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
         name="Skin",
         description="Override the livery skin on import (can also be switched live afterwards in Shader Editor / Tool panel)",
         items=_get_skin_items,
+    )
+    beamng_import_lights: BoolProperty(
+        name="Import Light Props",
+        description="Create Blender Spot/Point lights for JBeam SPOTLIGHT/POINTLIGHT props",
+        default=False,
     )
     models: CollectionProperty(type=BeamNGModelItem)
     active_model_index: IntProperty(default=0)
@@ -1743,7 +1870,7 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
             row = layout.row()
             row.prop(self, "parts_mode", expand=True)
             layout.label(
-                text="Flexbodies are placed from jbeam; props stay under 'Needs placement'",
+                text="Flexbodies and props are placed from jbeam",
                 icon="INFO",
             )
 
@@ -1774,7 +1901,9 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
         row.prop(self, "materials_mode")
         row.prop(self, "lights_mode")
         layout.prop(self, "skin_override")
-        layout.prop(self, "spread_out")
+        row_opts = layout.row(align=True)
+        row_opts.prop(self, "spread_out")
+        row_opts.prop(self, "beamng_import_lights")
 
     def execute(self, context):
         global _ACTIVE_PICKER_OP
@@ -1794,6 +1923,12 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
                 sharp_edges_from_normals=self.sharp_edges_from_normals,
                 sharp_angle_threshold=self.sharp_angle_threshold,
                 double_sided_faces=self.double_sided_faces,
+                fix_orientation=self.fix_orientation,
+                find_chains=self.find_chains,
+                auto_connect=self.auto_connect,
+                min_chain_length=self.min_chain_length,
+                keep_bind_info=self.keep_bind_info,
+                legacy_decomposed_order=self.legacy_decomposed_order,
             )
             base_cdae = CdaeImportSettings(
                 filepath=self.filepath,
@@ -1817,6 +1952,7 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
                 beamng_materials=self.materials_mode,
                 beamng_lights=self.lights_mode,
                 beamng_skin="" if self.skin_override == _SKIN_FROM_CONFIG_ID else self.skin_override,
+                beamng_import_lights=bool(self.beamng_import_lights),
                 base_dae_settings=base_dae,
                 base_cdae_settings=base_cdae,
             )
@@ -2043,6 +2179,47 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
                 "No parent collection given: slot offsets from parent parts were not applied, "
                 "the part may be misplaced."
             )
+        # Build node lookup from vehicle root (for prop placement via idRef/idX/idY) plus this part's own nodes
+        part_nodes_by_id: dict[str, ResolvedNode] = {}
+        if veh_root is not None:
+            raw_nodes = veh_root.get(JBEAM_NODES_PROP, "")
+            if isinstance(raw_nodes, str) and raw_nodes:
+                for nid, npos, npart in deserialize_jbeam_nodes(raw_nodes):
+                    part_nodes_by_id[nid] = ResolvedNode(
+                        id=nid, pos=npos, part_name=npart, slot_path=""
+                    )
+        p_nt_rots, p_nt_offs, p_nt_moves, _p_ign = _eval_node_transform_opts(
+            base_nt_opts, part_vars, part_components, warnings
+        )
+        for ndef in part.nodes:
+            if ndef.modifiers and "disable" in ndef.modifiers:
+                if eval_bool_expr(ndef.modifiers.get("disable"), part_vars, part_components):
+                    continue
+            from .expr import eval_modifier_expr, resolve_jbeam_string
+
+            nid = resolve_jbeam_string(ndef.id, part_vars, part_components) if ndef.id.startswith("$") else ndef.id
+            if not nid:
+                continue
+            nx, _ = eval_modifier_expr(ndef.x, part_vars, part_components)
+            ny, _ = eval_modifier_expr(ndef.y, part_vars, part_components)
+            nz, _ = eval_modifier_expr(ndef.z, part_vars, part_components)
+            if nx is None or ny is None or nz is None:
+                continue
+            if ndef.modifiers:
+                merged_n = _merge_node_transform_opts(base_nt_opts, ndef.modifiers)
+                n_rots, n_offs, n_moves, _ = _eval_node_transform_opts(
+                    merged_n, part_vars, part_components, warnings
+                )
+            else:
+                n_rots, n_offs, n_moves = p_nt_rots, p_nt_offs, p_nt_moves
+            f_npos, _ = apply_node_transforms_pure(
+                float(nx), float(ny), float(nz),
+                node_rotates=n_rots, node_offsets=n_offs, node_moves=n_moves,
+            )
+            part_nodes_by_id[nid] = ResolvedNode(
+                id=nid, pos=f_npos, part_name=part.name, slot_path=self.slot_path or "/"
+            )
+
         for mref in part.meshes:
             if not mref.mesh:
                 continue
@@ -2068,6 +2245,8 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
             sx0 = float(raw_scale.get("x", 1.0)) if raw_scale else 1.0
             sy0 = float(raw_scale.get("y", 1.0)) if raw_scale else 1.0
             sz0 = float(raw_scale.get("z", 1.0)) if raw_scale else 1.0
+            prop_rot_mat3: tuple[float, ...] | None = None
+            prop_placement = None
             if mref.kind == "flex":
                 f_pos, f_rot = apply_node_transforms_pure(
                     px0, py0, pz0, rx0, ry0, rz0,
@@ -2079,6 +2258,24 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
                     or any(abs(c) > 1e-6 for c in f_rot)
                     or any(abs(c - 1.0) > 1e-6 for c in f_scale)
                 )
+            elif mref.kind == "prop" and PLACE_PROPS:
+                prop_placement = compute_prop_placement_pure(
+                    mref.raw_row if isinstance(mref.raw_row, dict) else {},
+                    mref.modifiers if isinstance(mref.modifiers, dict) else {},
+                    part_nodes_by_id,
+                    part_vars,
+                    part_components,
+                    node_rotates=m_rots,
+                    node_offsets=m_offs,
+                    node_moves=m_moves,
+                    warnings=warnings,
+                )
+                if prop_placement is not None:
+                    f_pos = prop_placement.pos
+                    prop_rot_mat3 = prop_placement.rot_mat3
+                    f_rot, f_scale, has_xf = (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), True
+                else:
+                    f_pos, f_rot, f_scale, has_xf = (px0, py0, pz0), (rx0, ry0, rz0), (sx0, sy0, sz0), False
             else:
                 f_pos, f_rot, f_scale, has_xf = (px0, py0, pz0), (rx0, ry0, rz0), (sx0, sy0, sz0), False
 
@@ -2115,6 +2312,8 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
                     placement_rot_deg=f_rot,
                     placement_scale=f_scale,
                     has_placement_transform=has_xf,
+                    prop_rot_mat3=prop_rot_mat3,
+                    prop_placement=prop_placement,
                     material_overrides=mat_overrides,
                     groups=m_groups,
                     from_expression=mref.is_expr,
@@ -2185,6 +2384,12 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
                                     if (rm.kind == "flex" and rm.has_placement_transform)
                                     else None
                                 )
+                                is_placed_prop = (
+                                    PLACE_PROPS
+                                    and rm.kind == "prop"
+                                    and rm.has_placement_transform
+                                    and rm.prop_rot_mat3 is not None
+                                )
                                 side_tag = _infer_instance_side_tag(rm, insts) if is_multi_p else ""
                                 for ob_idx, orig_ob in enumerate(obs):
                                     true_dae_nm = rm.name or nm or orig_names[ob_idx]
@@ -2208,6 +2413,20 @@ class WM_OT_collada_beamng_import_part(bpy.types.Operator):
                                         ob[PLACED_MATRIX_PROP] = matrix_to_flat16(placed_mat)
                                         ob[AT_ORIGIN_PROP] = False
                                         ob["beamng_placed"] = True
+                                    elif is_placed_prop:
+                                        prop_mat = _build_prop_placed_matrix(rm, orig_worlds[ob_idx], warnings)
+                                        if prop_mat is not None:
+                                            if ob.parent is not None:
+                                                ob.parent = None
+                                            ob.matrix_world = prop_mat
+                                            ob[ORIG_MATRIX_PROP] = matrix_to_flat16(orig_worlds[ob_idx])
+                                            ob[PLACED_MATRIX_PROP] = matrix_to_flat16(prop_mat)
+                                            ob[AT_ORIGIN_PROP] = False
+                                            ob["beamng_placed"] = True
+                                        else:
+                                            if inst_idx > 0:
+                                                ob.matrix_world = orig_worlds[ob_idx]
+                                            ob[ORIG_MATRIX_PROP] = matrix_to_flat16(orig_worlds[ob_idx])
                                     else:
                                         if inst_idx > 0:
                                             ob.matrix_world = orig_worlds[ob_idx]

@@ -274,26 +274,59 @@ class MaterialsMixin:
         self.sw.open_element("library_images")
         export_dir = os.path.dirname(os.path.abspath(self.settings.filepath))
         use_copies = self.settings.use_texture_copies
+        known_exts = frozenset({
+            ".png", ".jpg", ".jpeg", ".tga", ".bmp", ".tif", ".tiff", ".exr", ".hdr", ".dds", ".webp",
+        })
+        ext_map = {
+            "PNG": ".png",
+            "JPEG": ".jpg",
+            "TARGA": ".tga",
+            "BMP": ".bmp",
+            "TIFF": ".tif",
+            "OPEN_EXR": ".exr",
+            "HDR": ".hdr",
+            "WEBP": ".webp",
+        }
+        used_export_files: set[str] = set()
+
+        def _pick_export_filename(image, img_key: str, src_path_hint: str = "") -> str:
+            raw_name = os.path.basename(image.name.replace("\\", "/"))
+            if not raw_name or raw_name in (".", ".."):
+                raw_name = img_key
+            stem, ext = os.path.splitext(raw_name)
+            if ext.lower() not in known_exts:
+                # Blender names duplicate images like "albedo.png.001"; keep the real format extension (#84)
+                hint_ext = os.path.splitext(src_path_hint)[1].lower() if src_path_hint else ""
+                if hint_ext not in known_exts:
+                    raw_fp = bpy.path.abspath(image.filepath, library=image.library) if image.filepath else ""
+                    hint_ext = os.path.splitext(raw_fp)[1].lower()
+                real_ext = hint_ext if hint_ext in known_exts else ext_map.get(image.file_format, ".png")
+                candidate = f"{raw_name}{real_ext}"
+                stem, ext = raw_name, real_ext
+            else:
+                candidate = raw_name
+            final = candidate
+            suffix = 1
+            while os.path.normcase(final) in used_export_files:
+                final = f"{stem}_{suffix}{ext}"
+                suffix += 1
+            used_export_files.add(os.path.normcase(final))
+            return final
 
         for img_key, image in self.key_image_map.items():
             is_generated = image.source == "GENERATED"
+            is_tiled = image.source == "TILED"
             is_dirty = image.is_dirty
             is_packed = image.packed_file is not None
 
-            export_file = os.path.basename(image.name.replace("\\", "/"))
-            if not export_file or export_file in (".", ".."):
-                export_file = img_key
-            if not os.path.splitext(export_file)[1]:
-                ext_map = {
-                    "PNG": ".png",
-                    "JPEG": ".jpg",
-                    "TARGA": ".tga",
-                    "BMP": ".bmp",
-                    "TIFF": ".tif",
-                    "OPEN_EXR": ".exr",
-                }
-                export_file += ext_map.get(image.file_format, ".png")
+            src_hint = ""
+            if not is_generated and image.filepath:
+                src_hint = os.path.normpath(bpy.path.abspath(image.filepath, library=image.library))
+                if is_tiled and "<UDIM>" in src_hint:
+                    tile_num = image.tiles[0].number if len(image.tiles) > 0 else 1001
+                    src_hint = src_hint.replace("<UDIM>", str(tile_num))
 
+            export_file = _pick_export_filename(image, img_key, src_hint)
             export_path = os.path.join(export_dir, export_file)
 
             if is_packed and not is_dirty and not is_generated and image.packed_file.data:
@@ -301,12 +334,13 @@ class MaterialsMixin:
                 try:
                     with open(export_path, "wb") as fp:
                         fp.write(image.packed_file.data)
+                    ref_path = export_file
                 except OSError as exc:
                     self.warnings.append(f"Could not write packed texture '{export_file}': {exc}")
-                    continue
-                ref_path = export_file
+                    ref_path = src_hint or export_file
             elif is_generated or is_dirty or is_packed:
                 os.makedirs(export_dir, exist_ok=True)
+                saved = True
                 try:
                     image.save_render(export_path, scene=self.scene)
                 except Exception:
@@ -314,27 +348,37 @@ class MaterialsMixin:
                     try:
                         image.filepath_raw = export_path
                         image.save()
-                    except Exception:
-                        continue
+                    except Exception as exc:
+                        saved = False
+                        self.warnings.append(f"Could not save texture '{image.name}': {exc}")
                     finally:
                         image.filepath_raw = orig
-                ref_path = export_file
+                ref_path = export_file if saved else (src_hint or export_file)
             else:
-                src_path = bpy.path.abspath(image.filepath, library=image.library)
-                src_path = os.path.normpath(src_path)
+                src_path = os.path.normpath(bpy.path.abspath(image.filepath, library=image.library))
+                if is_tiled:
+                    tile_num = image.tiles[0].number if len(image.tiles) > 0 else 1001
+                    src_path = src_path.replace("<UDIM>", str(tile_num))
+                    self.warnings.append(
+                        f"UDIM tiled texture '{image.name}' is not supported by COLLADA; exporting first tile ({tile_num})"
+                    )
                 if not os.path.exists(src_path):
-                    continue
-                if use_copies:
+                    # Emit the <image> element with its original path so <surface><init_from> never dangles (#85)
+                    self.warnings.append(f"Texture file not found: '{src_path}' (referenced by '{image.name}')")
+                    ref_path = src_path
+                elif use_copies:
                     os.makedirs(export_dir, exist_ok=True)
                     if os.path.normcase(os.path.abspath(src_path)) != os.path.normcase(
                         os.path.abspath(export_path)
                     ):
                         try:
                             shutil.copy2(src_path, export_path)
+                            ref_path = export_file
                         except OSError as exc:
                             self.warnings.append(f"Could not copy texture '{export_file}': {exc}")
-                            continue
-                    ref_path = export_file
+                            ref_path = src_path
+                    else:
+                        ref_path = export_file
                 else:
                     ref_path = src_path
 

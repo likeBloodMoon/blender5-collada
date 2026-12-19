@@ -57,6 +57,7 @@ class ImportSettings:
     fix_orientation: bool = False
     min_chain_length: int = 0
     keep_bind_info: bool = False
+    legacy_decomposed_order: bool = False
 
 
 
@@ -117,6 +118,9 @@ class DocumentImporter(ArchiveMixin, MaterialsMixin, MeshMixin, RigMixin, Animat
         self.imported_mesh_objects: list[Object] = []
         self.imported_objects_by_node_name: dict[str, list[Object]] = {}
         self.root_objects: list[Object] = []
+        self._created_objects: list[Object] = []
+        self._created_object_count: int = 0
+        self._object_cap_hit: bool = False
         self._kept_nodes: set[int] | None = None
         self._allowed_geom_ids: set[str] | None = None
         self._allowed_mat_ids: set[str] | None = None
@@ -279,6 +283,37 @@ class DocumentImporter(ArchiveMixin, MaterialsMixin, MeshMixin, RigMixin, Animat
         pre_collections = set(bpy.data.collections)
         try:
             return self._import_dae_tree(tree, deselect_existing=deselect_existing)
+        except RecursionError:
+            traceback.print_exc()
+            for ob in list(bpy.data.objects):
+                if ob not in pre_objects:
+                    try:
+                        bpy.data.objects.remove(ob, do_unlink=True)
+                    except Exception:
+                        pass
+            for data_coll, pre_set in (
+                (bpy.data.meshes, pre_meshes),
+                (bpy.data.armatures, pre_armatures),
+                (bpy.data.cameras, pre_cameras),
+                (bpy.data.lights, pre_lights),
+                (bpy.data.materials, pre_materials),
+                (bpy.data.images, pre_images),
+                (bpy.data.actions, pre_actions),
+                (bpy.data.collections, pre_collections),
+            ):
+                for item in list(data_coll):
+                    if item not in pre_set:
+                        try:
+                            data_coll.remove(item)
+                        except Exception:
+                            pass
+            rec_msg = "Node hierarchy is too deep to import (maximum recursion depth exceeded)"
+            msg = f"Import failed for '{entry_label}': {rec_msg}" if entry_label else f"Import failed: {rec_msg}"
+            if as_warning:
+                self.warnings.append(msg)
+            else:
+                self.errors.append(msg)
+            return False
         except Exception as exc:
             traceback.print_exc()
             # Clean up any objects / datablocks partially created before the failure
@@ -402,6 +437,18 @@ class DocumentImporter(ArchiveMixin, MaterialsMixin, MeshMixin, RigMixin, Animat
 
         # 8. Match scale & up-axis rotation on root objects
         self._apply_unit_and_up_axis()
+
+        # 9. Batch selection & active update once to avoid O(N^2) view-layer resyncs (#87)
+        if self._created_objects:
+            for ob in self._created_objects:
+                try:
+                    ob.select_set(True)
+                except RuntimeError:
+                    pass
+            try:
+                self.view_layer.objects.active = self._created_objects[-1]
+            except RuntimeError:
+                pass
 
         self.view_layer.update()
         return True

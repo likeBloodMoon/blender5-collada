@@ -634,8 +634,12 @@ def resolve_jbeam_string(
             return None
         if isinstance(res, str) and res.strip():
             return res.strip()
-        if isinstance(res, (int, float)) and not isinstance(res, bool) and math.isfinite(float(res)):
-            return _lua_to_str(res)
+        if isinstance(res, (int, float)) and not isinstance(res, bool):
+            try:
+                if math.isfinite(float(res)):
+                    return _lua_to_str(res)
+            except OverflowError:
+                return None
         return None
     if s.startswith("$") and len(s) >= 2 and s[1] not in ("+", "<", ">", "*") and _depth < 8:
         if s in vars_dict:
@@ -722,8 +726,12 @@ def eval_modifier_expr(
             res = _ExprParser(body, vars_dict, components_dict, expand_random=False).parse()
             if isinstance(res, _RandomCandidates):
                 res = res.values[0] if res.values else None
-            if isinstance(res, (int, float)) and not isinstance(res, bool) and math.isfinite(float(res)):
-                return float(res), None
+            if isinstance(res, (int, float)) and not isinstance(res, bool):
+                try:
+                    if math.isfinite(float(res)):
+                        return float(res), None
+                except OverflowError:
+                    return None, f"Modifier expression {val!r} overflowed float range"
             return None, f"Modifier expression {val!r} evaluated to non-number {res!r}"
         except (ExprError, TypeError, ValueError, ZeroDivisionError, OverflowError, RecursionError) as exc:
             return None, f"Could not evaluate modifier expression {val!r}: {exc}"

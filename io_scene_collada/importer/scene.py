@@ -28,6 +28,9 @@ from .xml_parse import (
 if TYPE_CHECKING:
     from bpy.types import Object
 
+MAX_IMPORTED_OBJECTS = 100_000
+MAX_NODE_DEPTH = 500
+
 
 class SceneMixin:
     def _compute_node_filter_plan(self, root: ET.Element, node_filter: set[str]) -> None:
@@ -373,8 +376,19 @@ class SceneMixin:
             self.lights_by_id[la_id] = la
 
     def _read_node_matrix(self, node: ET.Element) -> Matrix:
+        children = list(node)
+        if self.settings.legacy_decomposed_order and self._node_is_decomposed(node):
+            # Blender 4.5.1 wrote <scale>, <rotateZ/Y/X>, <translate> instead of T·Rz·Ry·Rx·S (#60).
+            # Reorder to translate -> rotate (preserving Z/Y/X order) -> scale when scale precedes translate.
+            tags = [_strip_ns(ch.tag) for ch in children]
+            if "scale" in tags and "translate" in tags and tags.index("scale") < tags.index("translate"):
+                translates = [ch for ch, t in zip(children, tags) if t == "translate"]
+                rotates = [ch for ch, t in zip(children, tags) if t == "rotate"]
+                scales = [ch for ch, t in zip(children, tags) if t == "scale"]
+                others = [ch for ch, t in zip(children, tags) if t not in ("translate", "rotate", "scale")]
+                children = [*translates, *rotates, *scales, *others]
         mat = Matrix.Identity(4)
-        for ch in node:
+        for ch in children:
             tag = _strip_ns(ch.tag)
             if tag == "matrix":
                 vals = _parse_floats(ch.text)
@@ -424,11 +438,8 @@ class SceneMixin:
     def _add_object_to_scene(self, name: str, data) -> Object:
         ob = bpy.data.objects.new(name=name, object_data=data)
         self.target_collection.objects.link(ob)
-        try:
-            ob.select_set(True)
-            self.view_layer.objects.active = ob
-        except RuntimeError:
-            pass
+        self._created_objects.append(ob)
+        self._created_object_count += 1
         return ob
 
     def _process_node(
@@ -438,7 +449,10 @@ class SceneMixin:
         parent_ob: Object | None,
         parent_bone: str | None = None,
         visiting: set[int] | None = None,
+        depth: int = 0,
     ) -> None:
+        if depth > MAX_NODE_DEPTH:
+            raise ValueError(f"Node hierarchy deeper than {MAX_NODE_DEPTH} levels is not supported")
         if self._kept_nodes is not None and id(node) not in self._kept_nodes:
             return
         if visiting is None:
@@ -446,6 +460,13 @@ class SceneMixin:
         node_key = id(node)
         node_id = node.attrib.get("id", "")
         node_name = node.attrib.get("name") or node_id or "Node"
+        if self._created_object_count >= MAX_IMPORTED_OBJECTS:
+            if not self._object_cap_hit:
+                self._object_cap_hit = True
+                self.warnings.append(
+                    f"Reached object limit ({MAX_IMPORTED_OBJECTS}); stopped expanding nodes at '{node_name}'"
+                )
+            return
         if node_key in visiting:
             self.warnings.append(f"Skipped cyclic <instance_node> reference to '{node_name}'")
             return
@@ -550,6 +571,23 @@ class SceneMixin:
                 created.append(ob)
 
             mat = self._read_node_matrix(node)
+            # Preserve shear on children of rotated, non-uniformly scaled parents (#90)
+            has_shear = False
+            if parent_ob is not None and not parent_bone:
+                m3 = mat.to_3x3()
+                cols = [m3.col[0], m3.col[1], m3.col[2]]
+                norms = [c.normalized() if c.length > 1e-8 else None for c in cols]
+                if all(n is not None for n in norms):
+                    max_dot = max(
+                        abs(norms[0].dot(norms[1])),
+                        abs(norms[0].dot(norms[2])),
+                        abs(norms[1].dot(norms[2])),
+                    )
+                    has_shear = max_dot > 1e-4
+            if has_shear:
+                loc_d, rot_d, scl_d = mat.decompose()
+                basis_mat = Matrix.LocRotScale(loc_d, rot_d, scl_d)
+                parent_inv_mat = mat @ basis_mat.inverted_safe()
             for ob in created:
                 if parent_ob is not None:
                     ob.parent = parent_ob
@@ -558,18 +596,32 @@ class SceneMixin:
                         ob.parent_bone = parent_bone
                 else:
                     self.root_objects.append(ob)
-                ob.matrix_basis = mat
+                if has_shear:
+                    ob.matrix_basis = basis_mat
+                    ob.matrix_parent_inverse = parent_inv_mat
+                else:
+                    ob.matrix_basis = mat
                 if node_id:
                     self.object_by_node_id[node_id] = ob
 
             primary_ob = created[0] if created else parent_ob
             for ino in inst_nodes:
+                if self._created_object_count >= MAX_IMPORTED_OBJECTS:
+                    if not self._object_cap_hit:
+                        self._object_cap_hit = True
+                        self.warnings.append(
+                            f"Reached object limit ({MAX_IMPORTED_OBJECTS}); "
+                            f"stopped expanding <instance_node> at '{node_name}'"
+                        )
+                    break
                 target_id = _uri_to_local_id(ino.attrib.get("url"))
                 src_node = self.lib_nodes_by_id.get(target_id)
                 if src_node is not None:
-                    self._process_node(src_node, node, primary_ob, visiting=visiting)
+                    self._process_node(src_node, node, primary_ob, visiting=visiting, depth=depth + 1)
 
             for ch in child_nodes:
-                self._process_node(ch, node, primary_ob, visiting=visiting)
+                if self._created_object_count >= MAX_IMPORTED_OBJECTS:
+                    break
+                self._process_node(ch, node, primary_ob, visiting=visiting, depth=depth + 1)
         finally:
             visiting.discard(node_key)

@@ -926,12 +926,26 @@ class MeshMixin:
                     )
                     if use_float:
                         lin = target_arr.astype(np.float32, copy=True)
-                        rgb = np.maximum(lin[:, :3], np.float32(0.0))
+                        raw_rgb = lin[:, :3]
+                        raw_a = lin[:, 3]
+                        bad_rgb = (~np.isfinite(raw_rgb)) | (raw_rgb > 1.0e4)
+                        bad_a = ~np.isfinite(raw_a)
+                        if bad_rgb.any() or bad_a.any():
+                            self.warnings.append(
+                                f"Mesh '{me.name}' color attribute '{cn}': clamped out-of-range or "
+                                "non-finite values during sRGB-to-linear conversion"
+                            )
+                        rgb = np.clip(
+                            np.nan_to_num(raw_rgb, nan=0.0, posinf=1.0e4, neginf=0.0),
+                            np.float32(0.0),
+                            np.float32(1.0e4),
+                        )
                         lin[:, :3] = np.where(
                             rgb <= 0.04045,
                             rgb / 12.92,
                             np.power((rgb + 0.055) / 1.055, 2.4),
                         ).astype(np.float32, copy=False)
+                        lin[:, 3] = np.nan_to_num(raw_a, nan=1.0, posinf=1.0, neginf=0.0)
                         cattr = me.color_attributes.new(name=cn, type="FLOAT_COLOR", domain=domain)
                         cattr.data.foreach_set("color", lin.ravel())
                     else:
