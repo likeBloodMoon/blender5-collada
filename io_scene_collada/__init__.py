@@ -748,7 +748,7 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
     )
 
     legacy_decomposed_order: BoolProperty(
-        name="Legacy Decomposed Order (4.5.1)",
+        name="Legacy Decomposed (4.5.1)",
         description=(
             "Interpret decomposed <scale>/<rotate>/<translate> node transforms in Blender 4.5.1 order "
             "when <scale> appears before <translate>"
@@ -765,21 +765,28 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
 
     def draw(self, context):
         layout = self.layout
-        layout.use_property_split = True
+        layout.use_property_split = False
         layout.use_property_decorate = False
 
         box = layout.box()
         box.label(text="Import Data Options", icon="MESH_DATA")
-        box.prop(self, "import_units")
-        box.prop(self, "custom_normals")
+        col = box.column(align=False)
+        col.prop(self, "import_units")
+        col.prop(self, "custom_normals")
         if self.custom_normals and not self.sharp_edges_from_normals:
-            box.prop(self, "fast_exact_normals")
-        box.prop(self, "sharp_edges_from_normals")
+            col.prop(self, "fast_exact_normals")
+        col.prop(self, "sharp_edges_from_normals")
         if self.sharp_edges_from_normals:
-            box.prop(self, "sharp_angle_threshold")
-        box.prop(self, "double_sided_faces")
-        box.prop(self, "legacy_decomposed_order")
-        box.prop(self, "archive_mode")
+            sub = col.column(align=True)
+            sub.label(text="Sharp Threshold")
+            sub.prop(self, "sharp_angle_threshold", text="")
+        sub = col.column(align=True)
+        sub.label(text="Double-Sided Faces")
+        sub.prop(self, "double_sided_faces", text="")
+        col.prop(self, "legacy_decomposed_order")
+        sub = col.column(align=True)
+        sub.label(text="Archive Models")
+        sub.prop(self, "archive_mode", text="")
 
         box = layout.box()
         box.label(text="Armature Options", icon="ARMATURE_DATA")
@@ -787,7 +794,9 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
         col.prop(self, "fix_orientation")
         col.prop(self, "find_chains")
         col.prop(self, "auto_connect")
-        col.prop(self, "min_chain_length")
+        sub = col.column(align=True)
+        sub.label(text="Minimum Chain Length")
+        sub.prop(self, "min_chain_length", text="")
 
         box = layout.box()
         box.prop(self, "keep_bind_info")
