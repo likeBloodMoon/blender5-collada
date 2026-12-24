@@ -4,7 +4,7 @@ All notable changes to **Collada (DAE) Import/Export for Blender 5.0+** are docu
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.8.0] - 2026-12-19
+## [1.8.0] - 2026-12-25
 
 - Added: **BeamNG JBeam Prop Rest-Pose Placement** — enabled `PLACE_PROPS = True` across full config imports and `wm.collada_beamng_import_part`; explicit props (`baseTranslation`, `baseTranslationGlobal*`, `baseRotationGlobal`) use the JBeam frame while in-place `.dae` props preserve their baked node position and orientation (plus part `nodeRotate*`/`nodeOffset*`/`nodeMove*`, `translationOffset`, and rest-pose dynamic offsets), with Origin ↔ In-Game toggle and `materialOverride` + v1.5 PBR paint attributes working identically to flexbodies
 - Fixed: **BeamNG Prop Rotation & Translation Math** — verified `baseTranslation` uses normalized meters (7/7 `< 0.05 m` vs 0/7 for raw edge fractions), fixed `baseRotationGlobal` to Torque3D `Rx(-x) @ Rz(-z) @ Ry(-y)` = `(Ry(y) @ Rz(z) @ Rx(x))^T` (22/26 `< 2°`, median error `0.13°` vs `35.1°` previously), fixed dynamic rest-pose `rotation` to `-X, -Z, -Y` intrinsic (`meshs.lua:155`), and added `translationGlobal` prop-axis conversion
@@ -21,7 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed (#93): **`.zip` drag-and-drop handler** — removed `.zip` from `IO_FH_collada.bl_file_extensions` so unrelated dropped zips aren't hijacked (`.zip` stays in **File → Import**)
 - Improved (#95): **Cached `detect_beamng_install()`** — cached results per path (cleared in `_on_preferences_update()`) to avoid disk I/O on every Preferences redraw and removed the dead `integrity.json` check
 - Added (#60): **Legacy Decomposed Order (4.5.1) import toggle** — added `legacy_decomposed_order` option on `WM_OT_collada_import` and `WM_OT_collada_beamng_picker` to reorder `<translate>`, `<rotate>` (preserving Z/Y/X order), `<scale>` when importing Blender 4.5.1 files where `<scale>` precedes `<translate>`
-- Tests: Added `tests/test_v180_issues.py` and `tests/test_v180_props.py` (wired into `.github/workflows/build.yml`); updated `tests/test_v170_bugtest_fixes.py` B6 for `PLACE_PROPS = True`
+- Fixed: **Solid BeamNG materials with `translucentBlendOp: "None"`** — parses `translucentBlendOp` into `BeamngMaterialSpec` and keeps layer 0 solid (`Alpha = 1.0`, `DITHERED`, unlinked) when `translucent: true` is paired with `translucentBlendOp: "None"` and no `alphaTest` (fixes see-through engines and parts with non-opaque alpha textures in both Full PBR and Base color only modes, while keeping `alphaTest`, `PreMulAlpha`/glass, and upper-layer opacity masks unchanged)
+- Fixed: **Unticked `.dae`/`.cdae` warning & skipped-mesh reporting** — `WM_OT_collada_beamng_picker` shows a live alert row above OK when any config-needed model file is unticked (in both `.dae` and `.cdae` modes), and `execute_beamng_import()` reports skipped primary meshes separately from missing meshes in the summary, warnings, and deduplicated import report with slot-tree rollup labels
+- Fixed: **Import dialog label clipping** — adjusted Collada import dialog layout so option labels no longer clip
+- Tests: Added `tests/test_v180_issues.py`, `tests/test_v180_props.py`, and `tests/test_v181_bugfixes.py` (wired into `.github/workflows/build.yml`); updated `tests/test_v170_bugtest_fixes.py` B6 for `PLACE_PROPS = True`
 
 ## [1.7.0] - 2026-12-16
 

@@ -43,13 +43,13 @@ This extension is a full port of Blender 4.5.1's Collada I/O to Python, with the
 
 ## Install
 
-1. Download `collada_io-1.7.0.zip` from [Releases](https://github.com/likeBloodMoon/blender5-collada/releases/latest) (pure Python — works on Windows, Linux, and macOS).
+1. Download `collada_io-1.8.0.zip` from [Releases](https://github.com/likeBloodMoon/blender5-collada/releases/latest) (pure Python — works on Windows, Linux, and macOS).
 2. Drag the `.zip` into Blender, or go to **Edit → Preferences → Get Extensions → ⌄ → Install from Disk…**
 3. **Restart Blender after updating.** Blender keeps the old add-on code loaded until it restarts.
 
 ```bash
 # or from the command line
-blender --command extension install-file -r user_default -e collada_io-1.7.0.zip
+blender --command extension install-file -r user_default -e collada_io-1.8.0.zip
 ```
 
 Every release has a `SHA256SUMS.txt` to verify the download.
@@ -91,7 +91,7 @@ Every release has a `SHA256SUMS.txt` to verify the download.
 - Import: static and skinned meshes, LODs, collision meshes, node hierarchy, exact game normals
 - Three normal modes: exact game normals, sharp edges, or raw GPU vertices
 - Export `[Experimental]`: static meshes, optional Zstandard compression
-- Reads all 6,319 `.cdae` files shipped with BeamNG.drive 0.40.6 with 0 errors
+- Reads all 7,165 v31 `.cdae` files shipped with BeamNG.drive 0.41.0 with 0 errors (2 legacy v26 files in `autotest.zip` are skipped as unsupported)
 
 </td>
 <td width="50%" valign="top">
@@ -137,7 +137,7 @@ Exporting thousands of separate objects got a lot faster in 1.5.4:
 
 ### Accuracy
 
-Each test scene is built in Blender, exported, imported again and compared corner by corner (64 round-trip cases; a core set also runs in CI):
+Each test scene is built in Blender, exported, imported again and compared corner by corner (33 round-trip checks; a core set also runs in CI):
 
 | What is checked | Covered |
 | --- | --- |
@@ -159,7 +159,7 @@ On every push, the legacy layout (`deduplicate_attributes=False`) is checked aga
 | Import option combinations | 567 | 0 failures |
 | Hostile files: XXE, billion laughs, zip bomb, zip-slip | | refused, or nothing written outside the import |
 | Malformed and truncated files | | clean error message, no crash |
-| BeamNG game `.cdae` files | 6,319 | 0 parse errors |
+| BeamNG game `.cdae` files (0.41.0) | 7,167 (7,165 v31 + 2 v26) | 0 parse errors (2 legacy v26 in `autotest.zip` cleanly refused) |
 | CI on every push | Blender 5.0.1 + 5.3.0 | 4.5.1 parity, deep verification, accuracy gate, fuzzing, archive tests |
 
 ## Usage
@@ -210,7 +210,7 @@ Open a vehicle `.zip` (for example `content\vehicles\etk800.zip`) and the **Impo
 | Config + other parts hidden | everything, with unused parts in excluded collections |
 | Everything | every mesh in the archive |
 
-Textures come from every `*.materials.json` in the car's zip and in `common.zip`. In testing, the ETK800 got 17 of 17 color textures and the Covet 34 of 34. With **1.7**, flexbodies are placed in their in-game positions (`pos`/`rot`/`scale`, mirrored `nodeOffset`, `materialOverride`, and linked duplicates for repeated parts such as left/right wheels, tires, hubs, and brakes), while JBeam **props** (steering wheels, pedals, needles, shifters) still keep their `.dae` position under **Needs placement** until 1.8. With **Full PBR**, the car also gets its factory paint, ambient occlusion, clearcoat, layered trim and see-through glass, and headlights and indicators use their real light materials.
+Textures come from every `*.materials.json` in the car's zip and in `common.zip`. In testing, the ETK800 got 17 of 17 color textures and the Covet 34 of 34. With **1.7**, flexbodies are placed in their in-game positions (`pos`/`rot`/`scale`, mirrored `nodeOffset`, `materialOverride`, and linked duplicates for repeated parts such as left/right wheels, tires, hubs, and brakes). With **1.8**, JBeam **props** (steering wheels, pedals, needles, shifters) are placed in their rest-pose in-game positions too (only props with missing or degenerate reference nodes fall back to **Needs placement**), and optional **light props** (`SPOTLIGHT`/`POINTLIGHT`) can be enabled via **Import Light Props**. With **Full PBR**, the car also gets its factory paint, ambient occlusion, clearcoat, layered trim and see-through glass, and headlights and indicators use their real light materials.
 
 <details>
 <summary><b>.cdae details and verification</b></summary>
@@ -225,7 +225,7 @@ Textures come from every `*.materials.json` in the car's zip and in `common.zip`
   - Unmerged: raw GPU vertices, for debugging.
 - Export `[Experimental]`: static meshes only, not yet confirmed in-game. BeamNG rebuilds `.cdae` from `.dae` on first load anyway, so `.dae` is still the recommended export for mods.
 - Verification:
-  - All 6,319 v31 files from BeamNG.drive 0.40.6 parsed with 0 errors (172 archives in 16 s, read-only).
+  - All 7,165 v31 files from BeamNG.drive 0.41.0 parsed with 0 errors (7,167 total across 176 archives in 17.9 s, read-only; 2 legacy v26 files in `autotest.zip` cleanly refused as unsupported).
   - Paired `.dae` vs `.cdae` on 396 objects: 0 m position error, max 0.04° rotation error (`Quat16`), exact UVs, ≤ 1/255 color difference, 100% material match.
   - Export round trip on the same 396 objects: 0 difference on every shape value, bounds, UVs and materials.
   - Game files are never committed. CI uses synthetic files only. See [`docs/cdae_format.md`](docs/cdae_format.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
@@ -236,7 +236,8 @@ Textures come from every `*.materials.json` in the car's zip and in `common.zip`
 
 | Version | Focus |
 | --- | --- |
-| 1.8 to 2.0 | JBeam prop placement (steering wheels, gauges, needles, pedals), v1.5 material JSON export, Roles-style static-prop export |
+| 1.9 | Vehicle report & BeamNG Check v2, v1.5 material JSON export, Roles-style static-prop export |
+| 2.0 | One-click vehicle import (drop Experimental label), full vanilla-vehicle regression scan, refreshed benchmarks |
 
 The full plan is in [ROADMAP.md](ROADMAP.md). For common BeamNG/Blender issues see [`docs/troubleshooting.md`](docs/troubleshooting.md), and for full speed/accuracy numbers see [`docs/benchmarks.md`](docs/benchmarks.md).
 
