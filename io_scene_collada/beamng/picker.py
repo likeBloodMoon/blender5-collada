@@ -651,6 +651,28 @@ def _collapse_warnings(raw_warnings: list[str], priority_first: list[str] | None
     return [f"{m} (×{counts[m]})" if counts[m] > 1 else m for m in order]
 
 
+def _picker_unticked_warning(models, config_path: str, parts_mode: str) -> str:
+    """Return an alert message when any config-needed model file is unticked in the picker dialog."""
+    if config_path == _NO_CONFIG_ID or parts_mode == "ALL":
+        return ""
+    unticked = [it for it in models if getattr(it, "used_by_config", False) and not getattr(it, "selected", True)]
+    if not unticked:
+        return ""
+    base_counts: dict[str, int] = {}
+    for it in unticked:
+        bk = os.path.basename(it.path).lower()
+        base_counts[bk] = base_counts.get(bk, 0) + 1
+    names = [
+        (it.display_name or it.path) if base_counts.get(os.path.basename(it.path).lower(), 0) > 1 else os.path.basename(it.path)
+        for it in unticked
+    ]
+    if len(names) == 1:
+        return f"{names[0]} is unticked but this config needs it. Parts will be missing."
+    if len(names) == 2:
+        return f"{names[0]} and {names[1]} are unticked but this config needs them. Parts will be missing."
+    return f"{', '.join(names[:2])} and {len(names) - 2} more are unticked but this config needs them. Parts will be missing."
+
+
 def _collect_unticked_skipped(
     own_primary: set[str],
     own_file_map: dict[str, set[str]],
@@ -660,7 +682,9 @@ def _collect_unticked_skipped(
     """Find primary meshes that exist only in unticked archive model files.
 
     Returns ``[(entry_path, sorted_mesh_names, top_labels), ...]`` where labels are derived
-    from the resolved slot descriptions (falling back to part names when empty).
+    from the resolved slot tree (rolling descendant skipped slots up to their topmost skipped
+    ancestor slot so major subsystems like Engine and Suspension surface first by total mesh
+    count, falling back to part names when slot descriptions are empty).
     """
     ticked_primary: set[str] = set()
     for path_k in selected_paths_set:
@@ -678,21 +702,39 @@ def _collect_unticked_skipped(
         sk = sorted(mnames & unticked_only)
         if not sk:
             continue
-        slot_counts: dict[str, int] = {}
-        part_counts: dict[str, int] = {}
+
+        # Map every skipped slot_path -> label (slot_description, falling back to part_name)
+        # so child slots (e.g. Intake/Transmission under Engine) roll up to their topmost skipped ancestor.
+        skipped_path_label: dict[str, str] = {}
         for m in sk:
-            seen_slots: set[str] = set()
-            seen_parts: set[str] = set()
             for rm in own_primary_insts.get(m, ()):
-                sd = rm.slot_description.strip()
-                if sd and sd not in seen_slots:
-                    seen_slots.add(sd)
-                    slot_counts[sd] = slot_counts.get(sd, 0) + 1
-                pn = rm.part_name.strip()
-                if pn and pn not in seen_parts:
-                    seen_parts.add(pn)
-                    part_counts[pn] = part_counts.get(pn, 0) + 1
-        counts = slot_counts if slot_counts else part_counts
+                sp = rm.slot_path.strip()
+                if not sp or sp == "/":
+                    continue
+                lbl = rm.slot_description.strip() or rm.part_name.strip()
+                if lbl and sp not in skipped_path_label:
+                    skipped_path_label[sp] = lbl
+
+        def _topmost_skipped_label(rm: ResolvedMesh, _path_map: dict[str, str] = skipped_path_label) -> str:
+            sp = rm.slot_path.strip()
+            if sp and sp != "/":
+                best_sp = ""
+                for cand_sp in _path_map:
+                    if sp == cand_sp or sp.startswith(cand_sp):
+                        if not best_sp or len(cand_sp) < len(best_sp):
+                            best_sp = cand_sp
+                if best_sp:
+                    return _path_map[best_sp]
+            return rm.slot_description.strip() or rm.part_name.strip()
+
+        counts: dict[str, int] = {}
+        for m in sk:
+            seen_lbls: set[str] = set()
+            for rm in own_primary_insts.get(m, ()):
+                lbl = _topmost_skipped_label(rm)
+                if lbl and lbl not in seen_lbls:
+                    seen_lbls.add(lbl)
+                    counts[lbl] = counts.get(lbl, 0) + 1
         ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
         labels = [k for k, _ in ordered[:3]]
         if len(ordered) > 3:
@@ -754,6 +796,7 @@ def _write_report_text_block(
             grp_str = ", ".join(sm.groups) if sm.groups else "(none)"
             lines.append(f"  - {sm.name} (part: {sm.part_name}, groups: {grp_str})")
         lines.append("")
+    unticked_lines_set: set[str] = set()
     if unticked_skipped:
         total_ut = sum(len(ms) for _p, ms, _lb in unticked_skipped)
         base_counts: dict[str, int] = {}
@@ -763,7 +806,9 @@ def _write_report_text_block(
         lines.append(f"Skipped meshes from unticked model files ({total_ut}):")
         for p, ms, lbs in unticked_skipped:
             show_full = base_counts.get(os.path.basename(p).lower(), 0) > 1
-            lines.append(f"  - {_format_unticked_entry(p, ms, lbs, show_full_path=show_full)}")
+            entry_line = _format_unticked_entry(p, ms, lbs, show_full_path=show_full)
+            unticked_lines_set.add(entry_line)
+            lines.append(f"  - {entry_line}")
             for m in ms:
                 insts = (own_primary_insts or {}).get(m, ())
                 if insts:
@@ -797,9 +842,10 @@ def _write_report_text_block(
         for gm in glass_fallbacks:
             lines.append(f"  - {gm}")
         lines.append("")
-    if warnings:
-        lines.append(f"Warnings ({len(warnings)}):")
-        for w in warnings:
+    report_warnings = [w for w in warnings if w not in unticked_lines_set] if unticked_lines_set else warnings
+    if report_warnings:
+        lines.append(f"Warnings ({len(report_warnings)}):")
+        for w in report_warnings:
             lines.append(f"  - {w}")
         lines.append("")
 
@@ -2019,6 +2065,12 @@ class WM_OT_collada_beamng_picker(bpy.types.Operator):
         row_opts = layout.row(align=True)
         row_opts.prop(self, "spread_out")
         row_opts.prop(self, "beamng_import_lights")
+
+        unticked_warn = _picker_unticked_warning(self.models, self.config_path, self.parts_mode)
+        if unticked_warn:
+            warn_row = layout.row()
+            warn_row.alert = True
+            warn_row.label(text=unticked_warn, icon="ERROR")
 
     def execute(self, context):
         global _ACTIVE_PICKER_OP

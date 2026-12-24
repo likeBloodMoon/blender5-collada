@@ -50,6 +50,7 @@ if repo_root not in sys.path:
     sys.path.insert(0, repo_root)
 
 import io_scene_collada
+from io_scene_collada.beamng import picker as bng_picker
 from io_scene_collada.beamng.picker import execute_beamng_import
 
 io_scene_collada.register()
@@ -320,6 +321,8 @@ def run_bug2():
                 ["type", "default", "description"],
                 ["tveh_engine", "tveh_eng_std", "Engine"],
                 ["tveh_susp", "tveh_susp_std", "Front Suspension"],
+                ["tveh_rad", "tveh_rad_std", "Radiator"],
+                ["tveh_exh", "tveh_exh_std", "Exhaust"],
                 ["tveh_misc", "tveh_misc_std", ""],
             ],
             "flexbodies": [
@@ -330,17 +333,55 @@ def run_bug2():
         },
         "tveh_eng_std": {
             "slotType": "tveh_engine",
+            "slots": [
+                ["type", "default", "description"],
+                ["tveh_intake", "tveh_intake_std", "Intake"],
+                ["tveh_trans", "tveh_trans_std", "Transmission"],
+            ],
             "flexbodies": [
                 ["mesh", "[group]:", "nonFlexMaterials"],
                 ["eng_block", ["g"]],
-                ["eng_head", ["g"]],
+            ],
+        },
+        "tveh_intake_std": {
+            "slotType": "tveh_intake",
+            "flexbodies": [
+                ["mesh", "[group]:", "nonFlexMaterials"],
+                ["int_pipe1", ["g"]],
+                ["int_pipe2", ["g"]],
+                ["int_pipe3", ["g"]],
+                ["int_pipe4", ["g"]],
+            ],
+        },
+        "tveh_trans_std": {
+            "slotType": "tveh_trans",
+            "flexbodies": [
+                ["mesh", "[group]:", "nonFlexMaterials"],
+                ["trans_case", ["g"]],
             ],
         },
         "tveh_susp_std": {
             "slotType": "tveh_susp",
             "flexbodies": [
                 ["mesh", "[group]:", "nonFlexMaterials"],
-                ["susp_arm", ["g"]],
+                ["susp_arm_l", ["g"]],
+                ["susp_arm_r", ["g"]],
+                ["susp_hub", ["g"]],
+            ],
+        },
+        "tveh_rad_std": {
+            "slotType": "tveh_rad",
+            "flexbodies": [
+                ["mesh", "[group]:", "nonFlexMaterials"],
+                ["rad_core", ["g"]],
+                ["rad_fan", ["g"]],
+            ],
+        },
+        "tveh_exh_std": {
+            "slotType": "tveh_exh",
+            "flexbodies": [
+                ["mesh", "[group]:", "nonFlexMaterials"],
+                ["exh_pipe", ["g"]],
             ],
         },
         "tveh_misc_std": {
@@ -355,8 +396,17 @@ def run_bug2():
     drive_dae = make_dae([
         ("shared_bracket", "mat_m"),
         ("eng_block", "mat_m"),
-        ("eng_head", "mat_m"),
-        ("susp_arm", "mat_m"),
+        ("int_pipe1", "mat_m"),
+        ("int_pipe2", "mat_m"),
+        ("int_pipe3", "mat_m"),
+        ("int_pipe4", "mat_m"),
+        ("trans_case", "mat_m"),
+        ("susp_arm_l", "mat_m"),
+        ("susp_arm_r", "mat_m"),
+        ("susp_hub", "mat_m"),
+        ("rad_core", "mat_m"),
+        ("rad_fan", "mat_m"),
+        ("exh_pipe", "mat_m"),
     ])
     misc_dae = make_dae([("misc_clip", "mat_m")])
     zp = os.path.join(tmpdir, "tveh.zip")
@@ -368,6 +418,7 @@ def run_bug2():
         zf.writestr("vehicles/tveh/base.pc", json.dumps({"format": 2, "parts": {}}))
 
     # Case A: drivetrain.dae unticked (body.dae and misc.dae ticked)
+    # Intake (4) + Transmission (1) roll up into Engine (1) => Engine=6, Front Suspension=3, Radiator=2, Exhaust=1
     reset()
     ok, summary, warns, errs = execute_beamng_import(
         bpy.context, filepath=zp, beamng_config="base", beamng_parts_mode="CONFIG",
@@ -376,11 +427,14 @@ def run_bug2():
     )
     assert ok and not errs, (errs, warns)
     assert "0 missing" in summary, summary
-    assert "3 meshes skipped: drivetrain.dae is unticked (Engine, Front Suspension)" in summary, summary
-    assert any("3 meshes skipped: drivetrain.dae is unticked (Engine, Front Suspension)" in w for w in warns), warns
+    expected_msg = "12 meshes skipped: drivetrain.dae is unticked (Engine, Front Suspension, Radiator, ...)"
+    assert expected_msg in summary, summary
+    assert any(expected_msg in w for w in warns), warns
     report_txt = bpy.data.texts["BeamNG import \u2013 tveh base"].as_string()
-    assert "drivetrain.dae" in report_txt and "eng_block" in report_txt and "eng_head" in report_txt and "susp_arm" in report_txt, report_txt
+    assert "drivetrain.dae" in report_txt and "eng_block" in report_txt and "susp_arm_l" in report_txt, report_txt
     assert "shared_bracket" not in report_txt.split("Skipped meshes from unticked")[1], report_txt
+    # Skipped line must appear ONCE in the report text block (not duplicated in Warnings)
+    assert report_txt.count(expected_msg) == 1, f"Expected once in report, got {report_txt.count(expected_msg)}:\n{report_txt}"
 
     # Case B: unticked file whose mesh has empty slot_description -> falls back to part_name (never empty "()")
     reset()
@@ -406,6 +460,81 @@ def run_bug2():
     assert not any("unticked" in w for w in warns_c), warns_c
     report_c = bpy.data.texts["BeamNG import \u2013 tveh base"].as_string()
     assert "unticked" not in report_c, report_c
+
+    # Case D: Picker dialog alert row logic (.dae & .cdae, toggles live, hidden in ALL / no-config)
+    class _Item:
+        def __init__(self, path, used_by_config, selected):
+            self.path = path
+            self.display_name = os.path.basename(path)
+            self.used_by_config = used_by_config
+            self.selected = selected
+
+    m_body = _Item("vehicles/tveh/body.dae", True, True)
+    m_drive = _Item("vehicles/tveh/drivetrain.dae", True, False)
+    m_opt = _Item("vehicles/tveh/extra.dae", False, False)
+    models = [m_body, m_drive, m_opt]
+
+    # Unticked used_by_config file -> warning shown in CONFIG & CONFIG_PLUS_HIDDEN
+    w1 = bng_picker._picker_unticked_warning(models, "vehicles/tveh/base.pc", "CONFIG")
+    assert w1 == "drivetrain.dae is unticked but this config needs it. Parts will be missing.", w1
+    w1b = bng_picker._picker_unticked_warning(models, "vehicles/tveh/base.pc", "CONFIG_PLUS_HIDDEN")
+    assert w1b == w1
+
+    # Re-ticking makes warning disappear
+    m_drive.selected = True
+    assert bng_picker._picker_unticked_warning(models, "vehicles/tveh/base.pc", "CONFIG") == ""
+
+    # Unticking again re-shows it; hidden in ALL ("Everything") and no-config modes
+    m_drive.selected = False
+    assert bng_picker._picker_unticked_warning(models, "vehicles/tveh/base.pc", "ALL") == ""
+    assert bng_picker._picker_unticked_warning(models, bng_picker._NO_CONFIG_ID, "CONFIG") == ""
+
+    # Works identically for .cdae filenames and multiple unticked files
+    c_items = [
+        _Item("vehicles/tveh/body.cdae", True, False),
+        _Item("vehicles/tveh/drivetrain.cdae", True, False),
+    ]
+    w2 = bng_picker._picker_unticked_warning(c_items, "vehicles/tveh/base.pc", "CONFIG")
+    assert "body.cdae" in w2 and "drivetrain.cdae" in w2 and "Parts will be missing." in w2, w2
+
+    # Exercise WM_OT_collada_beamng_picker.draw() alert row directly with a mock UILayout
+    class _FakeRow:
+        def __init__(self, labels_out):
+            self.alert = False
+            self._labels = labels_out
+        def label(self, text="", icon="NONE"):
+            self._labels.append((self.alert, icon, text))
+        def prop(self, *a, **kw):
+            pass
+        def operator(self, *a, **kw):
+            return type("_Op", (), {})()
+        def row(self, *a, **kw):
+            return _FakeRow(self._labels)
+        def box(self):
+            return _FakeRow(self._labels)
+        def template_list(self, *a, **kw):
+            pass
+
+    class _FakePickerOp:
+        filepath = zp
+        vehicle_name = "tveh"
+        config_path = "vehicles/tveh/base.pc"
+        parts_mode = "CONFIG"
+        common_status = "not found"
+        models = [m_body, m_drive]
+        def __init__(self, labels_out):
+            self.layout = _FakeRow(labels_out)
+
+    labels_unticked = []
+    bng_picker.WM_OT_collada_beamng_picker.draw(_FakePickerOp(labels_unticked), bpy.context)
+    alert_rows = [(a, ic, txt) for (a, ic, txt) in labels_unticked if a]
+    assert len(alert_rows) == 1 and alert_rows[0][1] == "ERROR" and "drivetrain.dae" in alert_rows[0][2], alert_rows
+
+    m_drive.selected = True
+    labels_ticked = []
+    bng_picker.WM_OT_collada_beamng_picker.draw(_FakePickerOp(labels_ticked), bpy.context)
+    assert not any(a for (a, _ic, _txt) in labels_ticked), labels_ticked
+
     print("  PASS bug2_unticked_dae_skipped_reporting")
 
 
