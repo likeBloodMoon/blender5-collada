@@ -27,13 +27,13 @@ https://github.com/user-attachments/assets/49f6d55f-81a5-47ed-aedf-721308c2df74
 
 Blender 5.0 removed the built-in COLLADA (`.dae`) importer and exporter. That broke game modding and engine pipelines that still run on `.dae`: BeamNG.drive, Second Life and OpenSim, Torque3D, Amnesia and others.
 
-This extension is a full port of Blender 4.5.1's Collada I/O to Python, with the same `wm.collada_import` / `wm.collada_export` operators and options, so old scripts keep working. It also fixes bugs from the original and writes `.dae` files about half the size. For BeamNG.drive it reads and writes `.cdae` and can import a whole vehicle config straight from the game's zips.
+This extension is a full port of Blender 4.5.1's Collada I/O to Python, with the same `wm.collada_import` / `wm.collada_export` operators and options, so old scripts keep working. It also fixes bugs from the original and writes `.dae` files typically about a third smaller, and up to half on meshes with vertex colors or several UV maps. For BeamNG.drive it reads and writes `.cdae` and can import a whole vehicle config straight from the game's zips.
 
 | | Blender 4.5.1 built-in | **This add-on (1.6.0)** |
 | --- | :---: | :---: |
 | Works in Blender 5.0 / 5.1 / 5.2 / 5.3 | ✗ | ✓ |
 | Same operators and options as 4.5.1 | ✓ | ✓ |
-| `.dae` file size (2M-triangle mesh) | 274 MB | **130 MB** |
+| `.dae` file size (2M-triangle mesh, flat grid, best case) | 274 MB | **130 MB** |
 | Export time (2M-triangle mesh, pure Python) | 3.2 s | 4.8 s |
 | Import time (5,000 objects) | 6.1 s | **3.4 s** |
 | Keeps custom normals through triangulation | ✗ | ✓ |
@@ -119,13 +119,13 @@ Measured on 29 Nov 2026: add-on **1.6.0 (pure Python)** on Blender 5.3.0 against
 | `.dae` size, 1M-triangle grid | **64 MB** | 134 MB |
 | Export, 2M-triangle grid | 4.7 s | 3.1 s |
 | Import, 2M-triangle grid | 9.9 s | 5.1 s |
-| `.dae` size, 2M-triangle grid | **130 MB** | 274 MB |
+| `.dae` size, 2M-triangle grid (flat grid, best case) | **130 MB** | 274 MB |
 | Export, skinned 100k tris (64 bones) | 0.5 s | 0.2 s |
 | Import, skinned 100k tris (64 bones) | 0.6 s | 0.3 s |
 | Export, 5,000 separate objects | 1.6 s | 0.4 s |
 | Import, 5,000 separate objects | **3.7 s** | 5.7 s |
 
-Files are about half the size because repeated UVs and colors are written once instead of once per corner. Even in 100% pure Python (no compiled binaries), streaming XML writes and vectorized NumPy formatting keep large-mesh export within ~1.5× of Blender 4.5.1's C++ exporter, and importing thousands of separate objects is faster than 4.5.1.
+Files are typically about a third smaller, and up to half on meshes with vertex colors or several UV maps, because repeated UVs and colors are written once instead of once per corner. Even in 100% pure Python (no compiled binaries), streaming XML writes and vectorized NumPy formatting keep large-mesh export within ~1.5× of Blender 4.5.1's C++ exporter, and importing thousands of separate objects is faster than 4.5.1.
 
 Exporting thousands of separate objects got a lot faster in 1.5.4:
 

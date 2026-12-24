@@ -28,7 +28,7 @@ All numbers below were measured on **29 Nov 2026** on **Windows 11 x64 (12 logic
 Every push runs:
 - **19/19** export structural/float byte-parity checks against Blender 4.5.1 LTS (`deduplicate_attributes=False`, max float delta `≤ 1e-5`).
 - **9/9** import parity checks + **33/33** deep cross-version & full-cycle round-trip checks.
-- **64** corner-by-corner round-trip accuracy cases (`tests/test_accuracy_roundtrip.py`).
+- **33** corner-by-corner round-trip accuracy checks (11 self-checks, 11 `.dae`, 11 `.cdae`) (`tests/test_accuracy_roundtrip.py`).
 - **200** fuzz iterations + malformed `.dae`, archive security, `.cdae`, and BeamNG config suites.
 
 ## Reproducing locally

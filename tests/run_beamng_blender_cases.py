@@ -12,11 +12,15 @@ Usage:
 
 from __future__ import annotations
 
+from collections import Counter
 import ctypes
 import json
 import os
+import re
 import sys
+import tempfile
 import time
+import zipfile
 
 import bpy
 from mathutils import Vector
@@ -127,14 +131,60 @@ def _is_object_in_excluded_only(ob) -> bool:
     return all(_is_excluded_chain(root_lc, c) for c in ob.users_collection)
 
 
+_CORNER_TAG_RE = re.compile(r" \[(FL|FR|RL|RR)\](?:\.\d+)?$")
+
+
 def _mesh_objects() -> list:
     return [ob for ob in bpy.data.objects if ob.type == "MESH"]
 
 
+def _obj_dae_name(ob) -> str:
+    dn = ob.get("beamng_dae_name")
+    return str(dn) if isinstance(dn, str) and dn else ob.name
+
+
 def _mesh_names_base(objs: list) -> set[str]:
-    # Strip Blender .001 deduplication suffixes only if needed? Wait: in a fresh scene
-    # every unique mesh name imported once should keep its exact name.
-    return {ob.name for ob in objs}
+    return {_obj_dae_name(ob) for ob in objs}
+
+
+def _mesh_counts_by_name(objs: list) -> Counter[str]:
+    return Counter(_obj_dae_name(ob) for ob in objs)
+
+
+def _expected_mesh_counts(res, *, include_alternatives: bool = False) -> Counter[str]:
+    return Counter(
+        m.name
+        for m in res.meshes
+        if m.source_category != "missing" and (include_alternatives or not m.is_alternative)
+    )
+
+
+def _check_four_corner_tags(obs: list) -> int:
+    """Verify every 4-corner tagged mesh has FL, FR, RL, RR once each at 4 distinct positions."""
+    bpy.context.view_layer.update()
+    by_dae: dict[str, list[tuple[str, Vector]]] = {}
+    for ob in obs:
+        m = _CORNER_TAG_RE.search(ob.name)
+        if m:
+            by_dae.setdefault(_obj_dae_name(ob), []).append((m.group(1), ob.matrix_world.translation.copy()))
+    four_corner_checked = 0
+    for dae_nm, items in by_dae.items():
+        if len(items) != 4:
+            continue
+        tags = [t for t, _p in items]
+        assert sorted(tags) == ["FL", "FR", "RL", "RR"], (
+            f"Four-corner part '{dae_nm}' has bad corner tags: {tags}"
+        )
+        positions = [p for _t, p in items]
+        for i in range(4):
+            for j in range(i + 1, 4):
+                dist = (positions[i] - positions[j]).length
+                assert dist > 0.05, (
+                    f"Four-corner part '{dae_nm}' instances {tags[i]} and {tags[j]} overlap "
+                    f"(dist={dist:.4f}m, p={positions[i]})"
+                )
+        four_corner_checked += 1
+    return four_corner_checked
 
 
 def _find_report_text() -> str:
@@ -187,7 +237,6 @@ def main() -> int:
         except Exception as exc:
             results.append({"case": case_id, "status": "FAIL", "error": f"{type(exc).__name__}: {exc}"})
             print(f"  [FAIL] {case_id}: {type(exc).__name__}: {exc}", flush=True)
-            raise
 
     # Baseline ALL import timing for covet.zip for comparison
     _reset_scene()
@@ -225,21 +274,57 @@ def main() -> int:
         )
         expected = res.primary_mesh_names()
         assert names == expected, f"diff: extra={names - expected}, miss={expected - names}"
+        got_counts = _mesh_counts_by_name(obs)
+        exp_counts = _expected_mesh_counts(res, include_alternatives=False)
+        count_diffs = {
+            k: (got_counts.get(k, 0), exp_counts.get(k, 0))
+            for k in sorted(set(got_counts) | set(exp_counts))
+            if got_counts.get(k, 0) != exp_counts.get(k, 0)
+        }
+        assert not count_diffs, f"Per-mesh instance count mismatch (got, expected): {count_diffs}"
+        n_four_corner = _check_four_corner_tags(obs)
+        assert n_four_corner >= 4, f"Expected >= 4 four-corner parts checked, got {n_four_corner}"
         hoods = [n for n in names if "hood" in n.lower() and "decal" not in n.lower()]
         assert hoods == ["covet_hood"], f"Expected ['covet_hood'], got {hoods}"
         assert not any("3wheel" in n.lower() for n in names), "Found unexpected 3wheel object"
         assert all(ob.get("beamng_config") == "13s_M" and ob.get("beamng_source") for ob in obs)
-        assert "Needs placement" in bpy.data.collections
+        # 1.8 prop placement: valid-ref props are placed; only missing/degenerate-ref props stay in Needs placement
+        np_coll = bpy.data.collections.get("Needs placement")
+        np_objs = set(np_coll.all_objects) if np_coll is not None else set()
+        valid_prop_names = {
+            m.name for m in res.meshes
+            if not m.is_alternative and m.kind == "prop" and m.has_placement_transform
+        }
+        invalid_prop_names = {
+            m.name for m in res.meshes
+            if not m.is_alternative and m.kind == "prop" and not m.has_placement_transform
+        }
+        for ob in obs:
+            if ob.get("beamng_kind") != "prop":
+                assert ob not in np_objs, f"Non-prop '{ob.name}' unexpectedly in Needs placement"
+                continue
+            dn = _obj_dae_name(ob)
+            if dn in valid_prop_names and dn not in invalid_prop_names:
+                assert ob.get("beamng_placed") is True, f"Valid-ref prop '{ob.name}' not marked placed"
+                assert ob not in np_objs, f"Valid-ref prop '{ob.name}' unexpectedly in Needs placement"
+            elif dn in invalid_prop_names and dn not in valid_prop_names:
+                assert not ob.get("beamng_placed"), f"Invalid-ref prop '{ob.name}' unexpectedly marked placed"
+                assert ob in np_objs, f"Invalid-ref prop '{ob.name}' missing from Needs placement"
         return {
             "objects": len(obs),
             "time_s": dt,
             "peak_mb": mb,
             "all_time_s": t_covet_all,
-            "notes": f"145 meshes (vs {covet_all_objs} in ALL; {dt}s vs {t_covet_all}s ALL); hood={hoods}",
+            "notes": (
+                f"{len(names)} unique / {len(obs)} instances (vs {covet_all_objs} in ALL; "
+                f"{dt}s vs {t_covet_all}s ALL); 4-corner={n_four_corner}; "
+                f"props_placed={len(valid_prop_names)}, np={len(np_objs)}"
+            ),
         }
 
     _run_case("covet.zip + 13s_M.pc", case_covet_13s_m)
     covet_dae_names = _mesh_names_base(_mesh_objects())
+    covet_dae_counts = _mesh_counts_by_name(_mesh_objects())
 
     # Case 2: covet.zip + 3wheel.pc
     def case_covet_3wheel():
@@ -255,7 +340,7 @@ def main() -> int:
         )
         assert op_res == {"FINISHED"}
         obs = _mesh_objects()
-        from_3w = [ob.name for ob in obs if "3wheel/covet_3wheel.dae" in str(ob.get("beamng_source", ""))]
+        from_3w = [_obj_dae_name(ob) for ob in obs if "3wheel/covet_3wheel.dae" in str(ob.get("beamng_source", ""))]
         assert len(from_3w) > 0, "Expected objects sourced from 3wheel/covet_3wheel.dae"
         return {
             "objects": len(obs),
@@ -291,9 +376,21 @@ def main() -> int:
             own_meshes=src.all_dae_mesh_names(),
             common_meshes=common_src.all_dae_mesh_names(),
         )
-        expected = res.primary_mesh_names() | res.alternative_mesh_names()
-        assert len(obs) == len(expected), f"objs={len(obs)} != resolver={len(expected)}"
-        return {"objects": len(obs), "time_s": dt, "peak_mb": mb, "notes": "legacy .pc exact mesh match"}
+        got_counts = _mesh_counts_by_name(obs)
+        exp_counts = _expected_mesh_counts(res, include_alternatives=True)
+        count_diffs = {
+            k: (got_counts.get(k, 0), exp_counts.get(k, 0))
+            for k in sorted(set(got_counts) | set(exp_counts))
+            if got_counts.get(k, 0) != exp_counts.get(k, 0)
+        }
+        assert not count_diffs, f"Per-mesh count mismatch (got, expected): {count_diffs}"
+        n_four_corner = _check_four_corner_tags(obs)
+        return {
+            "objects": len(obs),
+            "time_s": dt,
+            "peak_mb": mb,
+            "notes": f"legacy .pc exact {len(got_counts)} unique / {len(obs)} instances; 4-corner={n_four_corner}",
+        }
 
     _run_case("pickup.zip + d15_4wd_A.pc (legacy)", case_pickup_legacy)
 
@@ -356,7 +453,7 @@ def main() -> int:
         )
         assert op_res == {"FINISHED"}
         obs = _mesh_objects()
-        assert not any(ob.name.startswith("$") for ob in obs), "Found raw $= mesh name!"
+        assert not any(_obj_dae_name(ob).startswith("$") or ob.name.startswith("$") for ob in obs), "Found raw $= mesh name!"
         return {
             "objects": len(obs),
             "time_s": dt,
@@ -401,8 +498,8 @@ def main() -> int:
         obs = _mesh_objects()
         names = _mesh_names_base(obs)
         assert set(expected_cands).issubset(names), f"Missing log variants: {set(expected_cands) - names}"
-        visible_logs = [ob.name for ob in obs if ob.name in expected_cands and not _is_object_in_excluded_only(ob)]
-        hidden_logs = [ob.name for ob in obs if ob.name in expected_cands and _is_object_in_excluded_only(ob)]
+        visible_logs = [_obj_dae_name(ob) for ob in obs if _obj_dae_name(ob) in expected_cands and not _is_object_in_excluded_only(ob)]
+        hidden_logs = [_obj_dae_name(ob) for ob in obs if _obj_dae_name(ob) in expected_cands and _is_object_in_excluded_only(ob)]
         assert len(visible_logs) >= 1 and len(hidden_logs) >= 1, (visible_logs, hidden_logs)
         return {
             "objects": len(obs),
@@ -413,25 +510,25 @@ def main() -> int:
 
     _run_case("logs.zip (random() expr)", case_logs_random)
 
-    # Case 7: etk800.zip (cross-vehicle mesh etkc_engbaycrap reported as other-zip, not missing)
-    def case_etk800_other_zip():
+    # Case 7: etk800.zip + 854_190d_A.pc (unbound flexbody etkc_engbaycrap skipped, 0 missing)
+    def case_etk800_unbound_skip():
         _reset_scene()
         zpath = os.path.join(vdir, "etk800.zip")
         src = load_vehicle_source(zpath)
-        chosen_ce = src.default_config_for_vehicle("etk800") or src.all_configs[0]
-        # Pick a config that actually triggers etkc_engbaycrap
-        for ce in src.all_configs:
-            r = resolve_config(
-                ce.pc,
-                src.part_index.parts,
-                common_src.part_index.parts,
-                model_dir="etk800",
-                own_meshes=src.all_dae_mesh_names(),
-                common_meshes=common_src.all_dae_mesh_names(),
-            )
-            if "etkc_engbaycrap" in r.missing_meshes:
-                chosen_ce = ce
-                break
+        chosen_ce = next((ce for ce in src.all_configs if ce.name == "854_190d_A"), None)
+        assert chosen_ce is not None, "Config 854_190d_A not found in etk800.zip"
+        res = resolve_config(
+            chosen_ce.pc,
+            src.part_index.parts,
+            common_src.part_index.parts,
+            model_dir="etk800",
+            own_meshes=src.all_dae_mesh_names(),
+            common_meshes=common_src.all_dae_mesh_names(),
+        )
+        assert len(res.missing_meshes) == 0, f"Expected 0 missing meshes, got {res.missing_meshes}"
+        assert any(m.name == "etkc_engbaycrap" for m in res.skipped_unbound_meshes), (
+            f"Expected etkc_engbaycrap in skipped_unbound_meshes: {[m.name for m in res.skipped_unbound_meshes]}"
+        )
         op_res, dt, mb = _measure_call(
             lambda: bpy.ops.wm.collada_import(
                 filepath=zpath,
@@ -441,24 +538,114 @@ def main() -> int:
             )
         )
         assert op_res == {"FINISHED"}
+        obs = _mesh_objects()
+        names = _mesh_names_base(obs)
+        assert "etkc_engbaycrap" not in names, "etkc_engbaycrap should not be imported"
         rep = _find_report_text()
-        assert "Meshes in other vehicle zips" in rep and "etkc_engbaycrap" in rep, rep
-        assert "Missing meshes" not in rep or "etkc_engbaycrap" not in rep.split("Missing meshes")[-1], rep
+        assert "flexbodies skipped: no nodes in their groups:" in rep, rep
+        skipped_sec = rep.split("flexbodies skipped: no nodes in their groups:", 1)[1]
+        assert "etkc_engbaycrap" in skipped_sec, rep
+        assert "Missing meshes" not in rep, rep
+        assert "Meshes in other vehicle zips" not in rep, rep
         return {
-            "objects": len(_mesh_objects()),
+            "objects": len(obs),
             "time_s": dt,
             "peak_mb": mb,
-            "notes": f"config={chosen_ce.name}; etkc_engbaycrap classified as other_zip (not missing)",
+            "notes": f"config={chosen_ce.name}; etkc_engbaycrap skipped (unbound), not imported, 0 missing",
         }
 
-    _run_case("etk800.zip (cross-vehicle other_zip)", case_etk800_other_zip)
+    _run_case("etk800.zip + 854_190d_A.pc (unbound flexbody skip)", case_etk800_unbound_skip)
 
-    # Case 8: md_series.zip & percheron.zip (stale mesh references -> succeeds, listed in report)
-    def case_stale_meshes(zip_name: str):
+    # Case 7b: cross-vehicle other_zip reporting (self-written fixture; 0 stock zips currently trigger other_zip)
+    def case_other_zip_fixture():
+        _reset_scene()
+        minimal_dae = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">'
+            '<asset><up_axis>Z_UP</up_axis></asset>'
+            '<library_geometries>'
+            '<geometry id="{name}-mesh" name="{name}"><mesh>'
+            '<source id="{name}-pos"><float_array id="{name}-pos-arr" count="9">0 0 0 1 0 0 0 1 0</float_array>'
+            '<technique_common><accessor source="#{name}-pos-arr" count="3" stride="3">'
+            '<param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>'
+            '</accessor></technique_common></source>'
+            '<vertices id="{name}-verts"><input semantic="POSITION" source="#{name}-pos"/></vertices>'
+            '<triangles count="1"><input semantic="VERTEX" source="#{name}-verts" offset="0"/><p>0 1 2</p></triangles>'
+            '</mesh></geometry></library_geometries>'
+            '<library_visual_scenes><visual_scene id="Scene">'
+            '<node id="{name}" name="{name}" type="NODE">'
+            '<instance_geometry url="#{name}-mesh"/>'
+            '</node></visual_scene></library_visual_scenes>'
+            '<scene><instance_visual_scene url="#Scene"/></scene>'
+            '</COLLADA>'
+        )
+        with tempfile.TemporaryDirectory(prefix="collada_other_zip_") as tmpdir:
+            veha_zip = os.path.join(tmpdir, "veha.zip")
+            vehb_zip = os.path.join(tmpdir, "vehb.zip")
+            with zipfile.ZipFile(veha_zip, "w") as zf:
+                zf.writestr(
+                    "vehicles/veha/base.pc",
+                    json.dumps({"format": 2, "mainPartName": "veha_main", "parts": {"veha_main": "veha_main"}}),
+                )
+                zf.writestr(
+                    "vehicles/veha/veha.jbeam",
+                    json.dumps(
+                        {
+                            "veha_main": {
+                                "slotType": "main",
+                                "nodes": [
+                                    ["id", "posX", "posY", "posZ"],
+                                    {"group": "veha_body"},
+                                    ["n1", 0.0, 0.0, 0.0],
+                                    ["n2", 1.0, 0.0, 0.0],
+                                    ["n3", 0.0, 1.0, 0.0],
+                                ],
+                                "flexbodies": [
+                                    ["mesh", "[group]:"],
+                                    ["veha_body", ["veha_body"]],
+                                    ["vehb_crosspart", ["veha_body"]],
+                                ],
+                            }
+                        }
+                    ),
+                )
+                zf.writestr("vehicles/veha/veha.dae", minimal_dae.format(name="veha_body"))
+            with zipfile.ZipFile(vehb_zip, "w") as zf:
+                zf.writestr("vehicles/vehb/vehb.dae", minimal_dae.format(name="vehb_crosspart"))
+
+            op_res, dt, mb = _measure_call(
+                lambda: bpy.ops.wm.collada_import(
+                    filepath=veha_zip,
+                    beamng_config="vehicles/veha/base.pc",
+                    beamng_parts_mode="CONFIG",
+                    use_common=False,
+                )
+            )
+        assert op_res == {"FINISHED"}
+        obs = _mesh_objects()
+        names = _mesh_names_base(obs)
+        assert "veha_body" in names and "vehb_crosspart" not in names, names
+        rep = _find_report_text()
+        assert "Meshes in other vehicle zips" in rep and "vehb_crosspart" in rep, rep
+        assert "Missing meshes" not in rep, rep
+        return {
+            "objects": len(obs),
+            "time_s": dt,
+            "peak_mb": mb,
+            "notes": "self-written fixture (0 stock vehicles have real other_zip meshes); vehb_crosspart reported as other_zip, 0 missing",
+        }
+
+    _run_case("other_zip reporting (self-written fixture)", case_other_zip_fixture)
+
+    # Case 8: vivace.zip & percheron.zip (truly stale mesh references -> succeeds, listed in report)
+    def case_stale_meshes(zip_name: str, prefer_mesh: str | None = None):
         _reset_scene()
         zpath = os.path.join(vdir, zip_name)
         src = load_vehicle_source(zpath)
         chosen_ce = None
+        chosen_missing: list[str] = []
+        fallback_ce = None
+        fallback_missing: list[str] = []
         for ce in src.all_configs:
             r = resolve_config(
                 ce.pc,
@@ -469,9 +656,17 @@ def main() -> int:
                 common_meshes=common_src.all_dae_mesh_names(),
             )
             if r.missing_meshes:
-                chosen_ce = ce
-                break
-        assert chosen_ce is not None
+                if prefer_mesh and prefer_mesh in r.missing_meshes:
+                    chosen_ce = ce
+                    chosen_missing = sorted(r.missing_meshes)
+                    break
+                if fallback_ce is None:
+                    fallback_ce = ce
+                    fallback_missing = sorted(r.missing_meshes)
+        if chosen_ce is None:
+            chosen_ce = fallback_ce
+            chosen_missing = fallback_missing
+        assert chosen_ce is not None, f"No config with missing_meshes found in {zip_name}"
         op_res, dt, mb = _measure_call(
             lambda: bpy.ops.wm.collada_import(
                 filepath=zpath,
@@ -483,14 +678,16 @@ def main() -> int:
         assert op_res == {"FINISHED"}
         rep = _find_report_text()
         assert "Missing meshes" in rep, rep
+        for mname in chosen_missing:
+            assert mname in rep, f"Expected missing mesh {mname!r} in report:\n{rep}"
         return {
             "objects": len(_mesh_objects()),
             "time_s": dt,
             "peak_mb": mb,
-            "notes": f"config={chosen_ce.name}; succeeded with missing meshes listed in report",
+            "notes": f"config={chosen_ce.name}; missing={chosen_missing} listed in report",
         }
 
-    _run_case("md_series.zip (stale meshes)", lambda: case_stale_meshes("md_series.zip"))
+    _run_case("vivace.zip (stale meshes)", lambda: case_stale_meshes("vivace.zip", prefer_mesh="grp_shifter_sq_cablemount"))
     _run_case("percheron.zip (stale meshes)", lambda: case_stale_meshes("percheron.zip"))
 
     # Case 9: common.zip picker: 2 wheel .dae files with spread_out=True
@@ -531,7 +728,9 @@ def main() -> int:
         # Reference ALL import count (own meshes)
         _reset_scene()
         _, t_all, mb_all = _measure_call(lambda: bpy.ops.wm.collada_import(filepath=zpath))
-        all_count = len(_mesh_objects())
+        all_obs = _mesh_objects()
+        all_count = len(all_obs)
+        all_names = _mesh_names_base(all_obs)
 
         _reset_scene()
         src = load_vehicle_source(zpath)
@@ -546,7 +745,6 @@ def main() -> int:
         )
         assert op_res == {"FINISHED"}
         obs = _mesh_objects()
-        assert len(obs) == all_count, f"CONFIG_PLUS_HIDDEN count {len(obs)} != ALL {all_count}"
         res = resolve_config(
             ce.pc,
             src.part_index.parts,
@@ -555,9 +753,17 @@ def main() -> int:
             own_meshes=src.all_dae_mesh_names(),
             common_meshes=set(),
         )
+        exp_primary_counts = _expected_mesh_counts(res, include_alternatives=False)
+        extra_linked_dups = sum(max(0, c - 1) for c in exp_primary_counts.values())
+        assert len(obs) == all_count + extra_linked_dups, (
+            f"CONFIG_PLUS_HIDDEN count {len(obs)} != ALL({all_count}) + linked_dups({extra_linked_dups})"
+        )
+        assert _mesh_names_base(obs) == all_names, "Unique mesh set mismatch vs ALL"
         active_names = res.primary_mesh_names()
         non_cfg_visible = [
-            ob.name for ob in obs if ob.name not in active_names and not _is_object_in_excluded_only(ob)
+            _obj_dae_name(ob)
+            for ob in obs
+            if _obj_dae_name(ob) not in active_names and not _is_object_in_excluded_only(ob)
         ]
         assert not non_cfg_visible, f"Non-config objects leaked into visible collection: {non_cfg_visible[:10]}"
         return {
@@ -565,7 +771,7 @@ def main() -> int:
             "time_s": dt,
             "peak_mb": mb,
             "all_time_s": t_all,
-            "notes": f"objs={len(obs)} == ALL({all_count}); 0 non-config objects visible",
+            "notes": f"objs={len(obs)} == ALL({all_count})+{extra_linked_dups} linked dups; 0 non-config visible",
         }
 
     _run_case("utv.zip (CONFIG_PLUS_HIDDEN)", case_utv_hidden)
@@ -585,14 +791,18 @@ def main() -> int:
         assert op_res == {"FINISHED"}
         obs = _mesh_objects()
         cdae_names = _mesh_names_base(obs)
+        cdae_counts = _mesh_counts_by_name(obs)
         assert cdae_names == covet_dae_names, (
             f"CDAE vs DAE mismatch: extra={cdae_names - covet_dae_names}, miss={covet_dae_names - cdae_names}"
+        )
+        assert cdae_counts == covet_dae_counts, (
+            f"CDAE vs DAE count mismatch: { {k: (cdae_counts[k], covet_dae_counts[k]) for k in set(cdae_counts)|set(covet_dae_counts) if cdae_counts[k] != covet_dae_counts[k]} }"
         )
         return {
             "objects": len(obs),
             "time_s": dt,
             "peak_mb": mb,
-            "notes": f"100% identical {len(cdae_names)} object names vs .dae import",
+            "notes": f"100% identical {len(cdae_names)} unique / {len(obs)} instances vs .dae import",
         }
 
     _run_case("covet.zip + 13s_M.pc (.cdae)", case_covet_cdae)
@@ -614,7 +824,13 @@ def main() -> int:
             f,
             indent=2,
         )
-    print(f"\nAll {len(results)} Step 4 cases PASSED on Blender {bl_ver}! Saved: {out_path}")
+    passed = [r for r in results if r["status"] == "PASS"]
+    failed = [r for r in results if r["status"] != "PASS"]
+    print(f"\nStep 4 summary on Blender {bl_ver}: {len(passed)} passed, {len(failed)} failed (total {len(results)}). Saved: {out_path}")
+    if failed:
+        for r in failed:
+            print(f"  FAILED: {r['case']} -> {r.get('error')}")
+        return 1
     return 0
 
 
