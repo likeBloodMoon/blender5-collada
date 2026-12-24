@@ -17,9 +17,9 @@ https://github.com/user-attachments/assets/49f6d55f-81a5-47ed-aedf-721308c2df74
 
 <sub>ETK800 imported from etk800.zip with the 854_190d_A config. Renders: EEVEE.</sub>
 
-<img src="docs/images/beamng_covet_pbr.jpg" alt="BeamNG Covet imported from covet.zip in Blender" width="820">
+<img src="docs/images/beamng_ardente.jpg" alt="BeamNG Cherrier Ardente imported from vivace.zip in Blender" width="820">
 
-<sub>Covet DXi_M imported straight from the game's <code>covet.zip</code>: factory paint, layered materials, glass and lights (BeamNG Full PBR, 1.5.6). Rendered in EEVEE.</sub>
+<sub>Cherrier Ardente S 310 DCT imported straight from the game's <code>vivace.zip</code>: factory paint, wheels, glass and interior (1.8.0). Studio, lighting and number plate added for the render. Rendered in Cycles.</sub>
 
 [Install](#install) · [Features](#features) · [Benchmarks](#benchmarks-and-tests) · [BeamNG](#beamng-drive) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
@@ -193,6 +193,14 @@ Game meshes often come in with missed creases and stray sharp edges from roundin
 ![Imported vehicle fender with clean sharp edges](docs/images/sharp_after_fender.jpg)
 
 ## BeamNG.drive
+
+<div align="center">
+
+<img src="docs/images/beamng_ardente_engine.jpg" alt="Ardente engine bay after import" width="820">
+
+<sub>The same import with the hood opened by hand: engine, battery and cooling parts come in with the config.</sub>
+
+</div>
 
 Open a vehicle `.zip` (for example `content\vehicles\etk800.zip`) and the **Import BeamNG Archive** dialog lists its `.pc` configs. Pick one and choose what to import:
 
