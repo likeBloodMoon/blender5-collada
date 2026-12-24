@@ -375,8 +375,11 @@ def _build_stage_shader(
     nrm_tex = _load_tex_node(stage.normal_map, "Normal", stage.normal_uv, "Non-Color", -1220)
     em_tex = _load_tex_node(stage.emissive_map, "Emissive", stage.emissive_uv, "sRGB", -1780)
 
-    # Opacity: layer 0 only reads opacity when translucent or alphaTest; upper layers always read as layer mask
-    need_opacity = (stage_idx > 0) or spec.translucent or spec.alpha_test
+    # Opacity: layer 0 only reads opacity when effectively translucent or alphaTest;
+    # explicit translucentBlendOp "None" disables blending (keeping alphaTest and upper-layer masks intact).
+    blend_disabled = spec.translucent_blend_op.lower() == "none"
+    eff_translucent = spec.translucent and not blend_disabled
+    need_opacity = (stage_idx > 0) or eff_translucent or spec.alpha_test
     op_tex = (
         _load_tex_node(stage.opacity_map, "Opacity", stage.opacity_uv, "Non-Color", -1500)
         if need_opacity
@@ -415,7 +418,7 @@ def _build_stage_shader(
         return None, None
 
     def _wire_layer0_alpha(alpha_sock) -> None:
-        if not (spec.translucent or spec.alpha_test):
+        if not (eff_translucent or spec.alpha_test):
             # Solid material: ignore layer 0 opacity completely, keep default opaque render method
             alpha_sock.default_value = 1.0
             if spec.double_sided:
@@ -439,7 +442,7 @@ def _build_stage_shader(
                 links.new(clip.outputs[0], alpha_sock)
             else:
                 alpha_sock.default_value = 1.0 if (op_scalar or 0.0) > spec.alpha_ref else 0.0
-        elif spec.translucent and has_layer0_opacity:
+        elif eff_translucent and has_layer0_opacity:
             if hasattr(ma, "surface_render_method"):
                 ma.surface_render_method = "BLENDED"
             ma.use_backface_culling = False
@@ -447,7 +450,7 @@ def _build_stage_shader(
                 links.new(op_sock, alpha_sock)
             else:
                 alpha_sock.default_value = op_scalar
-        elif spec.translucent and _is_glass_name(ma.name, spec.name):
+        elif eff_translucent and _is_glass_name(ma.name, spec.name):
             if hasattr(ma, "surface_render_method"):
                 ma.surface_render_method = "BLENDED"
             ma.use_backface_culling = False

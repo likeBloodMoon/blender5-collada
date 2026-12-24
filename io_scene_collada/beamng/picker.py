@@ -651,6 +651,69 @@ def _collapse_warnings(raw_warnings: list[str], priority_first: list[str] | None
     return [f"{m} (×{counts[m]})" if counts[m] > 1 else m for m in order]
 
 
+def _collect_unticked_skipped(
+    own_primary: set[str],
+    own_file_map: dict[str, set[str]],
+    selected_paths_set: set[str],
+    own_primary_insts: dict[str, list[ResolvedMesh]],
+) -> list[tuple[str, list[str], list[str]]]:
+    """Find primary meshes that exist only in unticked archive model files.
+
+    Returns ``[(entry_path, sorted_mesh_names, top_labels), ...]`` where labels are derived
+    from the resolved slot descriptions (falling back to part names when empty).
+    """
+    ticked_primary: set[str] = set()
+    for path_k in selected_paths_set:
+        mnames = own_file_map.get(path_k)
+        if mnames:
+            ticked_primary.update(mnames & own_primary)
+    unticked_only = own_primary - ticked_primary
+    if not unticked_only:
+        return []
+
+    results: list[tuple[str, list[str], list[str]]] = []
+    for path_k, mnames in sorted(own_file_map.items()):
+        if path_k in selected_paths_set:
+            continue
+        sk = sorted(mnames & unticked_only)
+        if not sk:
+            continue
+        slot_counts: dict[str, int] = {}
+        part_counts: dict[str, int] = {}
+        for m in sk:
+            seen_slots: set[str] = set()
+            seen_parts: set[str] = set()
+            for rm in own_primary_insts.get(m, ()):
+                sd = rm.slot_description.strip()
+                if sd and sd not in seen_slots:
+                    seen_slots.add(sd)
+                    slot_counts[sd] = slot_counts.get(sd, 0) + 1
+                pn = rm.part_name.strip()
+                if pn and pn not in seen_parts:
+                    seen_parts.add(pn)
+                    part_counts[pn] = part_counts.get(pn, 0) + 1
+        counts = slot_counts if slot_counts else part_counts
+        ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+        labels = [k for k, _ in ordered[:3]]
+        if len(ordered) > 3:
+            labels.append("...")
+        results.append((path_k, sk, labels))
+    return results
+
+
+def _format_unticked_entry(
+    entry_path: str,
+    meshes: list[str],
+    labels: list[str],
+    *,
+    show_full_path: bool = False,
+) -> str:
+    fname = entry_path if show_full_path else os.path.basename(entry_path)
+    noun = "mesh" if len(meshes) == 1 else "meshes"
+    hint = f" ({', '.join(labels)})" if labels else ""
+    return f"{len(meshes)} {noun} skipped: {fname} is unticked{hint}"
+
+
 def _write_report_text_block(
     vehicle_name: str,
     config_name: str,
@@ -660,6 +723,8 @@ def _write_report_text_block(
     common_count: int,
     warnings: list[str],
     glass_fallbacks: list[str] | None = None,
+    unticked_skipped: list[tuple[str, list[str], list[str]]] | None = None,
+    own_primary_insts: dict[str, list[ResolvedMesh]] | None = None,
 ) -> None:
     title = f"BeamNG import \u2013 {vehicle_name} {config_name}"
     txt = bpy.data.texts.get(title)
@@ -688,6 +753,26 @@ def _write_report_text_block(
         for sm in res.skipped_unbound_meshes:
             grp_str = ", ".join(sm.groups) if sm.groups else "(none)"
             lines.append(f"  - {sm.name} (part: {sm.part_name}, groups: {grp_str})")
+        lines.append("")
+    if unticked_skipped:
+        total_ut = sum(len(ms) for _p, ms, _lb in unticked_skipped)
+        base_counts: dict[str, int] = {}
+        for p, _ms, _lb in unticked_skipped:
+            bk = os.path.basename(p).lower()
+            base_counts[bk] = base_counts.get(bk, 0) + 1
+        lines.append(f"Skipped meshes from unticked model files ({total_ut}):")
+        for p, ms, lbs in unticked_skipped:
+            show_full = base_counts.get(os.path.basename(p).lower(), 0) > 1
+            lines.append(f"  - {_format_unticked_entry(p, ms, lbs, show_full_path=show_full)}")
+            for m in ms:
+                insts = (own_primary_insts or {}).get(m, ())
+                if insts:
+                    rm0 = insts[0]
+                    part_lbl = rm0.part_name or "(none)"
+                    slot_lbl = rm0.slot_description or "(none)"
+                    lines.append(f"      - {m} (part: {part_lbl}, slot: {slot_lbl})")
+                else:
+                    lines.append(f"      - {m}")
         lines.append("")
     if res.other_zip_meshes:
         lines.append(f"Meshes in other vehicle zips ({len(res.other_zip_meshes)}):")
@@ -1393,11 +1478,23 @@ def execute_beamng_import(
 
     # Compare expected primary meshes against objects actually created (#55)
     expected_primary = set(com_primary)
+    unticked_skipped: list[tuple[str, list[str], list[str]]] = []
     if explicit_models:
         selected_paths_set = {m.path for m in own_models_to_import}
         for path_k, mnames in own_file_map.items():
             if path_k in selected_paths_set:
                 expected_primary.update(mnames & own_primary)
+        unticked_skipped = _collect_unticked_skipped(
+            own_primary, own_file_map, selected_paths_set, own_primary_insts
+        )
+        if unticked_skipped:
+            ut_base_counts: dict[str, int] = {}
+            for p, _ms, _lb in unticked_skipped:
+                bk = os.path.basename(p).lower()
+                ut_base_counts[bk] = ut_base_counts.get(bk, 0) + 1
+            for p, ms, lbs in unticked_skipped:
+                show_full = ut_base_counts.get(os.path.basename(p).lower(), 0) > 1
+                priority_warnings.append(_format_unticked_entry(p, ms, lbs, show_full_path=show_full))
     else:
         expected_primary.update(own_primary)
     unloaded_primary = sorted(expected_primary - (imported_own_names | imported_common_names))
@@ -1432,6 +1529,8 @@ def execute_beamng_import(
         len(imported_common_names),
         warnings,
         glass_fallbacks=glass_fallbacks,
+        unticked_skipped=unticked_skipped,
+        own_primary_insts=own_primary_insts,
     )
 
     total_missing = len(res.missing_meshes) + len(unloaded_primary)
@@ -1440,6 +1539,22 @@ def execute_beamng_import(
         f"({len(imported_own_names)} {src_bname}, {len(imported_common_names)} common.zip), "
         f"{total_missing} missing"
     )
+    if unticked_skipped:
+        if len(unticked_skipped) == 1:
+            p0, ms0, lbs0 = unticked_skipped[0]
+            summary += f", {_format_unticked_entry(p0, ms0, lbs0)}"
+        else:
+            total_ut = sum(len(ms) for _p, ms, _lb in unticked_skipped)
+            ut_base_counts_s: dict[str, int] = {}
+            for p, _ms, _lb in unticked_skipped:
+                bk = os.path.basename(p).lower()
+                ut_base_counts_s[bk] = ut_base_counts_s.get(bk, 0) + 1
+            fnames = [
+                p if ut_base_counts_s.get(os.path.basename(p).lower(), 0) > 1 else os.path.basename(p)
+                for p, _ms, _lb in unticked_skipped
+            ]
+            noun = "mesh" if total_ut == 1 else "meshes"
+            summary += f", {total_ut} {noun} skipped: {', '.join(fnames)} unticked"
     if lights_created:
         summary += f", {lights_created} light(s)"
     if res.skipped_unbound_meshes:
