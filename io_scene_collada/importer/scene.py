@@ -442,6 +442,16 @@ class SceneMixin:
         self._created_object_count += 1
         return ob
 
+    def _check_object_cap(self, context_label: str) -> bool:
+        if self._created_object_count >= MAX_IMPORTED_OBJECTS:
+            if not self._object_cap_hit:
+                self._object_cap_hit = True
+                self.warnings.append(
+                    f"Reached object limit ({MAX_IMPORTED_OBJECTS}); stopped expanding {context_label}"
+                )
+            return True
+        return False
+
     def _process_node(
         self,
         node: ET.Element,
@@ -460,12 +470,7 @@ class SceneMixin:
         node_key = id(node)
         node_id = node.attrib.get("id", "")
         node_name = node.attrib.get("name") or node_id or "Node"
-        if self._created_object_count >= MAX_IMPORTED_OBJECTS:
-            if not self._object_cap_hit:
-                self._object_cap_hit = True
-                self.warnings.append(
-                    f"Reached object limit ({MAX_IMPORTED_OBJECTS}); stopped expanding nodes at '{node_name}'"
-                )
+        if self._check_object_cap(f"nodes at '{node_name}'"):
             return
         if node_key in visiting:
             self.warnings.append(f"Skipped cyclic <instance_node> reference to '{node_name}'")
@@ -481,6 +486,8 @@ class SceneMixin:
             if node_type == "JOINT":
                 if parent_node is None or parent_node.attrib.get("type", "NODE").upper() != "JOINT":
                     if parent_ob is None or parent_ob.type != "ARMATURE":
+                        if self._check_object_cap(f"armature at '{node_name}'"):
+                            return
                         arm_data = bpy.data.armatures.new(name="Armature")
                         arm_ob = self._add_object_to_scene("Armature", arm_data)
                         if parent_ob is not None:
@@ -513,6 +520,8 @@ class SceneMixin:
                 gid = _uri_to_local_id(ig.attrib.get("url"))
                 me = self.meshes_by_id.get(gid)
                 if me is not None:
+                    if self._check_object_cap(f"instances at '{node_name}'"):
+                        break
                     ob = self._add_object_to_scene(node_name, me)
                     self._apply_material_bindings(ig, ob, gid)
                     self._apply_extra_vertex_groups(ob, gid)
@@ -538,6 +547,8 @@ class SceneMixin:
                     gid = self.morphs_by_id[cid].geometry_id
                 me = self.meshes_by_id.get(gid)
                 if me is not None:
+                    if self._check_object_cap(f"controllers at '{node_name}'"):
+                        break
                     ob = self._add_object_to_scene(node_name, me)
                     self._apply_material_bindings(ic, ob, gid)
                     self._apply_extra_vertex_groups(ob, gid)
@@ -552,15 +563,19 @@ class SceneMixin:
                 cam_id = _uri_to_local_id(icam.attrib.get("url"))
                 cam = self.cameras_by_id.get(cam_id)
                 if cam is not None:
+                    if self._check_object_cap(f"cameras at '{node_name}'"):
+                        break
                     created.append(self._add_object_to_scene(node_name, cam))
 
             for ila in inst_lights:
                 la_id = _uri_to_local_id(ila.attrib.get("url"))
                 la = self.lights_by_id.get(la_id)
                 if la is not None:
+                    if self._check_object_cap(f"lights at '{node_name}'"):
+                        break
                     created.append(self._add_object_to_scene(node_name, la))
 
-            if not created:
+            if not created and not self._check_object_cap(f"nodes at '{node_name}'"):
                 is_arm = any(c.attrib.get("type", "NODE").upper() == "JOINT" for c in child_nodes)
                 if is_arm:
                     arm_data = bpy.data.armatures.new(name=node_name)
@@ -569,6 +584,9 @@ class SceneMixin:
                 else:
                     ob = self._add_object_to_scene(node_name, None)
                 created.append(ob)
+
+            if not created:
+                return
 
             mat = self._read_node_matrix(node)
             # Preserve shear on children of rotated, non-uniformly scaled parents (#90)
@@ -606,13 +624,7 @@ class SceneMixin:
 
             primary_ob = created[0] if created else parent_ob
             for ino in inst_nodes:
-                if self._created_object_count >= MAX_IMPORTED_OBJECTS:
-                    if not self._object_cap_hit:
-                        self._object_cap_hit = True
-                        self.warnings.append(
-                            f"Reached object limit ({MAX_IMPORTED_OBJECTS}); "
-                            f"stopped expanding <instance_node> at '{node_name}'"
-                        )
+                if self._check_object_cap(f"<instance_node> at '{node_name}'"):
                     break
                 target_id = _uri_to_local_id(ino.attrib.get("url"))
                 src_node = self.lib_nodes_by_id.get(target_id)
@@ -620,7 +632,7 @@ class SceneMixin:
                     self._process_node(src_node, node, primary_ob, visiting=visiting, depth=depth + 1)
 
             for ch in child_nodes:
-                if self._created_object_count >= MAX_IMPORTED_OBJECTS:
+                if self._check_object_cap(f"nodes at '{node_name}'"):
                     break
                 self._process_node(ch, node, primary_ob, visiting=visiting, depth=depth + 1)
         finally:

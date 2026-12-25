@@ -229,7 +229,7 @@ def _vec3_differs(val: Any, default_xyz: tuple[float, float, float], eps: float 
             try:
                 if abs(float(comp) - target) > eps:
                     return True
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return True
         return False
     if isinstance(val, (list, tuple)):
@@ -242,7 +242,7 @@ def _vec3_differs(val: Any, default_xyz: tuple[float, float, float], eps: float 
             try:
                 if abs(float(comp) - target) > eps:
                     return True
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return True
         return False
     return False

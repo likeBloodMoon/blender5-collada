@@ -236,7 +236,10 @@ def _create_beamng_light_objects(
         label = f"{rl.part_name}_{rl.func or rl.kind.lower()}_{idx}"
         la = bpy.data.lights.new(name=label, type=rl.kind)
         la.color = rl.color
-        la.energy = max(rl.brightness * 50.0, 1.0)
+        la.energy = rl.brightness * 50.0 if (math.isfinite(rl.brightness) and rl.brightness > 0.0) else 0.0
+        if math.isfinite(rl.range_m) and rl.range_m > 0.0:
+            la.use_custom_distance = True
+            la.cutoff_distance = rl.range_m
         la.use_shadow = rl.cast_shadows
         if rl.kind == "SPOT":
             outer = max(1.0, min(179.0, rl.outer_angle_deg))

@@ -538,11 +538,174 @@ def run_bug2():
     print("  PASS bug2_unticked_dae_skipped_reporting")
 
 
+def run_codex_fixes():
+    import math
+    from io_scene_collada.beamng.expr import eval_modifier_expr
+    from io_scene_collada.beamng.parts import PartDef, MeshRef, NodeDef
+    from io_scene_collada.beamng.resolve import (
+        PcConfig,
+        ResolvedLight,
+        ResolvedNode,
+        _eval_node_transform_opts,
+        compute_prop_placement_pure,
+        resolve_config,
+    )
+    from io_scene_collada.beamng.picker import _create_beamng_light_objects
+    from io_scene_collada.importer import scene as scene_mod
+    from io_scene_collada.import_collada import DocumentImporter, ImportSettings
+
+    # 1. Huge integer (10**400) / non-finite float overflow guards in beamng/resolve.py & expr.py
+    huge = 10 ** 400
+    val_em, w_em = eval_modifier_expr(huge, {}, {})
+    assert val_em is None and w_em is not None, (val_em, w_em)
+
+    nodes_by_id = {
+        "n0": ResolvedNode(id="n0", pos=(0.0, 0.0, 0.0), part_name="p", slot_path="main", groups=("g",)),
+        "nx": ResolvedNode(id="nx", pos=(1.0, 0.0, 0.0), part_name="p", slot_path="main", groups=("g",)),
+        "ny": ResolvedNode(id="ny", pos=(0.0, 1.0, 0.0), part_name="p", slot_path="main", groups=("g",)),
+    }
+    prop_warns = []
+    pl = compute_prop_placement_pure(
+        {
+            "idRef:": "n0", "idX:": "nx", "idY:": "ny",
+            "baseTranslation": {"x": huge, "y": 0.0, "z": 0.0},
+            "min": huge,
+            "offset": huge,
+        },
+        {},
+        nodes_by_id,
+        {},
+        {},
+        warnings=prop_warns,
+    )
+    assert pl is not None and all(math.isfinite(c) for c in pl.pos), pl
+    assert len(prop_warns) >= 3, f"Expected overflow warnings for baseTranslation/min/offset, got {prop_warns}"
+
+    nt_warns = []
+    _r, offs, _m, _ig = _eval_node_transform_opts(
+        {"nodeOffset": {"x": huge, "y": 1.0, "z": float("inf")}},
+        {},
+        {},
+        nt_warns,
+    )
+    assert offs[0] == (0.0, 1.0, 0.0), offs
+    assert len(nt_warns) >= 2, f"Expected overflow/non-finite warnings, got {nt_warns}"
+
+    # Light prop with huge brightness & non-finite range
+    pdef = PartDef(
+        name="p_main",
+        file="p.jbeam",
+        slot_types=["main"],
+        nodes=[
+            NodeDef(id="n0", x=0.0, y=0.0, z=0.0, groups=("g",)),
+            NodeDef(id="nx", x=1.0, y=0.0, z=0.0, groups=("g",)),
+            NodeDef(id="ny", x=0.0, y=1.0, z=0.0, groups=("g",)),
+        ],
+        light_props=[
+            MeshRef(
+                mesh="SPOTLIGHT",
+                is_expr=False,
+                kind="light",
+                raw_row={
+                    "idRef:": "n0", "idX:": "nx", "idY:": "ny",
+                    "lightBrightness": huge,
+                    "lightRange": float("inf"),
+                },
+            ),
+        ],
+    )
+    pc = PcConfig(path="base.pc", fmt=2, model="p", main_part_name="p_main", main_part_path="/", by_name={"main": "p_main"})
+    r_cfg = resolve_config(pc, {"p_main": pdef}, {})
+    assert len(r_cfg.lights) == 1
+    assert math.isfinite(r_cfg.lights[0].brightness) and r_cfg.lights[0].brightness == 1.0
+    assert math.isfinite(r_cfg.lights[0].range_m) and r_cfg.lights[0].range_m == 10.0
+    assert len(r_cfg.warnings) >= 2, f"Expected light overflow warnings, got {r_cfg.warnings}"
+    print("  PASS codex1_overflow_float")
+
+    # 2. MAX_IMPORTED_OBJECTS enforced before every created object (single node with many instances)
+    reset()
+    inst_geoms_xml = "\n".join(f'        <instance_geometry url="#g0"/>' for _ in range(25))
+    dae_cap = f"""<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset><up_axis>Z_UP</up_axis></asset>
+  <library_cameras>
+    <camera id="c0"><optics><technique_common><perspective><xfov>45</xfov><znear>0.1</znear><zfar>100</zfar></perspective></technique_common></optics></camera>
+  </library_cameras>
+  <library_lights>
+    <light id="l0"><technique_common><point><color>1 1 1</color></point></technique_common></light>
+  </library_lights>
+  <library_geometries>
+    <geometry id="g0" name="g0"><mesh>
+      <source id="g0-p"><float_array id="g0-pa" count="9">0 0 0 1 0 0 0 1 0</float_array>
+        <technique_common><accessor source="#g0-pa" count="3" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common>
+      </source>
+      <vertices id="g0-v"><input semantic="POSITION" source="#g0-p"/></vertices>
+      <triangles count="1"><input semantic="VERTEX" source="#g0-v" offset="0"/><p>0 1 2</p></triangles>
+    </mesh></geometry>
+  </library_geometries>
+  <library_visual_scenes>
+    <visual_scene id="Scene">
+      <node id="BigNode" name="BigNode" type="NODE">
+{inst_geoms_xml}
+        <instance_camera url="#c0"/>
+        <instance_light url="#l0"/>
+      </node>
+      <node id="EmptyAfterCap" name="EmptyAfterCap" type="NODE"/>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>"""
+    cap_path = os.path.join(tmpdir, "cap_multi_inst.dae")
+    with open(cap_path, "w", encoding="utf-8") as f:
+        f.write(dae_cap)
+    old_cap = scene_mod.MAX_IMPORTED_OBJECTS
+    try:
+        scene_mod.MAX_IMPORTED_OBJECTS = 5
+        imp = DocumentImporter(bpy.context, ImportSettings(filepath=cap_path))
+        imp.import_document()
+        assert len(bpy.data.objects) == 5, f"Expected exactly 5 objects under cap=5, got {len(bpy.data.objects)}"
+        cap_warns = [w for w in imp.warnings if "Reached object limit" in w]
+        assert len(cap_warns) == 1, f"Expected cap warning once, got {cap_warns}"
+    finally:
+        scene_mod.MAX_IMPORTED_OBJECTS = old_cap
+    print("  PASS codex2_object_cap_per_instance")
+
+    # 3 & 4. Light range_m -> cutoff_distance and brightness 0 / dim without floor=1.0
+    reset()
+    root_coll = bpy.data.collections.new("LightTest")
+    bpy.context.scene.collection.children.link(root_coll)
+    ident = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    lights_in = [
+        ResolvedLight(kind="SPOT", func="headlight", part_name="p", slot_path="s", pos=(0.0, 0.0, 0.0), rot_mat3=ident, range_m=25.0, brightness=2.0),
+        ResolvedLight(kind="SPOT", func="zero", part_name="p", slot_path="s", pos=(0.0, 0.0, 0.0), rot_mat3=ident, range_m=0.0, brightness=0.0),
+        ResolvedLight(kind="POINT", func="dim", part_name="p", slot_path="s", pos=(0.0, 0.0, 0.0), rot_mat3=ident, range_m=-3.0, brightness=0.01),
+        ResolvedLight(kind="POINT", func="infrange", part_name="p", slot_path="s", pos=(0.0, 0.0, 0.0), rot_mat3=ident, range_m=float("inf"), brightness=0.005),
+    ]
+    n_created = _create_beamng_light_objects(root_coll, lights_in)
+    assert n_created == 4, n_created
+    by_func = {o.get("beamng_func"): o.data for o in bpy.data.objects if o.type == "LIGHT"}
+    assert by_func["headlight"].use_custom_distance is True
+    assert abs(by_func["headlight"].cutoff_distance - 25.0) < 1e-4
+    assert abs(by_func["headlight"].energy - 100.0) < 1e-4
+
+    assert by_func["zero"].use_custom_distance is False
+    assert abs(by_func["zero"].energy - 0.0) < 1e-6, f"Zero brightness must give 0 energy, got {by_func['zero'].energy}"
+
+    assert by_func["dim"].use_custom_distance is False
+    assert abs(by_func["dim"].energy - 0.5) < 1e-6, f"Dim brightness 0.01 must give 0.5 energy, got {by_func['dim'].energy}"
+
+    assert by_func["infrange"].use_custom_distance is False
+    assert abs(by_func["infrange"].energy - 0.25) < 1e-6, f"Dim brightness 0.005 must give 0.25 energy, got {by_func['infrange'].energy}"
+    print("  PASS codex3_and_4_light_range_and_brightness")
+
+
 mode = argv[2] if len(argv) > 2 else "all"
 if mode in ("all", "bug1"):
     run_bug1()
 if mode in ("all", "bug2"):
     run_bug2()
+if mode in ("all", "codex"):
+    run_codex_fixes()
 print("ALL V1.8.1 BUGFIX TESTS PASSED")
 '''
 

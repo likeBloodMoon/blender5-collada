@@ -140,6 +140,49 @@ def _merge_node_transform_opts(base: dict[str, Any], extra: dict[str, Any]) -> d
     return out
 
 
+def _safe_eval_float(
+    val: Any,
+    vars_dict: dict[str, Any],
+    components_dict: dict[str, Any],
+    warnings: list[str] | None,
+    default: float = 0.0,
+) -> float:
+    """Safely evaluate a JBeam numeric value or expression to a finite float.
+
+    Returns ``default`` and appends a warning on overflow or non-finite values.
+    """
+    if val is None or val == "":
+        return default
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        try:
+            f = float(val)
+        except OverflowError:
+            if warnings is not None:
+                warnings.append(f"Numeric value {val!r} overflowed float range; using {default}")
+            return default
+        if not math.isfinite(f):
+            if warnings is not None:
+                warnings.append(f"Non-finite numeric value {val!r}; using {default}")
+            return default
+        return f
+    num, w = eval_modifier_expr(val, vars_dict, components_dict)
+    if w and warnings is not None:
+        warnings.append(w)
+    if num is None:
+        return default
+    try:
+        f = float(num)
+    except OverflowError:
+        if warnings is not None:
+            warnings.append(f"Evaluated value {val!r} overflowed float range; using {default}")
+        return default
+    if not math.isfinite(f):
+        if warnings is not None:
+            warnings.append(f"Evaluated value {val!r} is not finite; using {default}")
+        return default
+    return f
+
+
 def _eval_node_transform_opts(
     opts: dict[str, Any],
     vars_dict: dict[str, Any],
@@ -158,14 +201,7 @@ def _eval_node_transform_opts(
     moves: dict[int, tuple[float, float, float]] = {}
 
     def _ev_f(val: Any, default: float = 0.0) -> float:
-        if val is None or val == "":
-            return default
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return float(val)
-        num, w = eval_modifier_expr(val, vars_dict, components_dict)
-        if w:
-            warnings.append(w)
-        return default if num is None else float(num)
+        return _safe_eval_float(val, vars_dict, components_dict, warnings, default)
 
     for key, val in opts.items():
         m = _NODE_TRANSFORM_KEY_RE.match(key)
@@ -363,14 +399,7 @@ def compute_prop_placement_pure(
     degenerate (and no global ``baseTranslationGlobal*`` + ``baseRotationGlobal`` pair is given).
     """
     def _ev_f(val: Any, default: float = 0.0) -> float:
-        if val is None or val == "":
-            return default
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return float(val)
-        num, w = eval_modifier_expr(val, vars_dict, components_dict)
-        if w and warnings is not None:
-            warnings.append(w)
-        return default if num is None else float(num)
+        return _safe_eval_float(val, vars_dict, components_dict, warnings, default)
 
     def _ev_vec(d: Any) -> tuple[float, float, float]:
         if not isinstance(d, dict):
@@ -605,8 +634,10 @@ def _parse_light_color(raw: Any) -> tuple[float, float, float]:
             r = float(raw.get("r", 255)) / 255.0
             g = float(raw.get("g", 255)) / 255.0
             b = float(raw.get("b", 255)) / 255.0
+            if not (math.isfinite(r) and math.isfinite(g) and math.isfinite(b)):
+                return (1.0, 1.0, 1.0)
             return (min(max(r, 0.0), 1.0), min(max(g, 0.0), 1.0), min(max(b, 0.0), 1.0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return (1.0, 1.0, 1.0)
     if isinstance(raw, str):
         s = raw.strip().lstrip("#")
@@ -719,8 +750,12 @@ def _parse_single_paint_dict(item: dict[str, Any]) -> PcPaint:
     bc = item.get("baseColor")
     if isinstance(bc, (list, tuple)) and len(bc) >= 3:
         try:
-            rgb = (max(0.0, float(bc[0])), max(0.0, float(bc[1])), max(0.0, float(bc[2])))
-        except (TypeError, ValueError):
+            c0, c1, c2 = float(bc[0]), float(bc[1]), float(bc[2])
+            if math.isfinite(c0) and math.isfinite(c1) and math.isfinite(c2):
+                rgb = (max(0.0, c0), max(0.0, c1), max(0.0, c2))
+            else:
+                rgb = (1.0, 1.0, 1.0)
+        except (TypeError, ValueError, OverflowError):
             rgb = (1.0, 1.0, 1.0)
     else:
         rgb = (1.0, 1.0, 1.0)
@@ -728,7 +763,13 @@ def _parse_single_paint_dict(item: dict[str, Any]) -> PcPaint:
     def _f(key: str, default: float) -> float:
         val = item.get(key)
         if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return max(0.0, min(1.0, float(val)))
+            try:
+                f = float(val)
+            except OverflowError:
+                return default
+            if not math.isfinite(f):
+                return default
+            return max(0.0, min(1.0, f))
         return default
 
     return PcPaint(
@@ -1622,12 +1663,7 @@ def resolve_config(
                 _pvars: dict[str, Any] = part_vars,
             ) -> float:
                 v = _lmods.get(key) if key in _lmods else _lraw.get(key)
-                if v is None or v == "":
-                    return default
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    return float(v)
-                n, _w = eval_modifier_expr(v, _pvars, components)
-                return default if n is None else float(n)
+                return _safe_eval_float(v, _pvars, components, result.warnings, default)
 
             l_kind = "SPOT" if lref.mesh == "SPOTLIGHT" else "POINT"
             brightness = _ev_light_f("lightBrightness", 1.0)

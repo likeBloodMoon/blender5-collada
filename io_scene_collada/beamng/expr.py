@@ -707,6 +707,16 @@ def eval_mesh_expr(
     return lits, True, [f"Mesh expression {expr_str!r} evaluated to non-string {val!r}"]
 
 
+def _to_finite_float(val: Any) -> tuple[float | None, str | None]:
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None, f"Invalid numeric value {val!r}: overflowed float range"
+    if not math.isfinite(f):
+        return None, f"Invalid numeric value {val!r}: not finite"
+    return f, None
+
+
 def eval_modifier_expr(
     val: Any,
     vars_dict: dict[str, Any],
@@ -714,7 +724,7 @@ def eval_modifier_expr(
 ) -> tuple[float | None, str | None]:
     """Safely evaluate a numeric modifier value (or $= expression). Returns (float_or_None, warning)."""
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val), None
+        return _to_finite_float(val)
     if not isinstance(val, str):
         return None, None
     s = val.strip()
@@ -727,25 +737,27 @@ def eval_modifier_expr(
             if isinstance(res, _RandomCandidates):
                 res = res.values[0] if res.values else None
             if isinstance(res, (int, float)) and not isinstance(res, bool):
-                try:
-                    if math.isfinite(float(res)):
-                        return float(res), None
-                except OverflowError:
-                    return None, f"Modifier expression {val!r} overflowed float range"
+                f, w = _to_finite_float(res)
+                if f is not None:
+                    return f, None
+                return None, f"Modifier expression {val!r} overflowed or was non-finite"
             return None, f"Modifier expression {val!r} evaluated to non-number {res!r}"
         except (ExprError, TypeError, ValueError, ZeroDivisionError, OverflowError, RecursionError) as exc:
             return None, f"Could not evaluate modifier expression {val!r}: {exc}"
     if s.startswith("$"):
         v = vars_dict.get(s)
         if isinstance(v, (int, float)) and not isinstance(v, bool):
-            return float(v), None
+            return _to_finite_float(v)
         if isinstance(v, str) and v.strip().startswith("$="):
             return eval_modifier_expr(v, vars_dict, components_dict)
         return None, f"Unresolved modifier variable {val!r}"
     try:
-        return float(s), None
-    except ValueError:
+        f = float(s)
+    except (ValueError, OverflowError):
         return None, f"Non-numeric modifier value {val!r}"
+    if not math.isfinite(f):
+        return None, f"Non-finite modifier value {val!r}"
+    return f, None
 
 
 def eval_string_expr(
