@@ -644,6 +644,8 @@ class CdaeExporter:
                 )
 
                 if mdata is None:
+                    if ob.type != "MESH":
+                        self.warnings.append(f"Skipped '{ob.name}' ({ob.type}): evaluated to empty mesh")
                     continue
 
                 mesh_idx = len(exported_meshes)

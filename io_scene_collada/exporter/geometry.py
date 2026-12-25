@@ -17,6 +17,7 @@ from ..collada_utils import (
     get_geometry_id,
     get_material_id,
     get_mesh_copy,
+    get_morph_target_id,
 )
 from ..xml_writer import (
     encode_xml,
@@ -70,16 +71,25 @@ def _dedup_float_rows(arr_2d):
 
 class GeometryMixin:
     def _export_geometries(self) -> None:
-        # Export normal MESH objects before MESH_CONVERTIBLE_TYPES so normal meshes always
-        # claim their unchanged geometry IDs regardless of scene order.
+        # Export unmodified MESH objects first, then modified MESH copies, then unmodified
+        # convertibles, then modified convertibles so normal meshes keep their exact IDs
+        # regardless of scene order.
+        geom_types = ("MESH", *MESH_CONVERTIBLE_TYPES)
+        ordered: list[list[Object]] = [[], [], [], []]
+        for ob in self.export_set:
+            if ob.type in geom_types and ob.data:
+                is_mod = self._needs_own_geometry_id(ob)
+                bucket = (1 if is_mod else 0) if ob.type == "MESH" else (3 if is_mod else 2)
+                ordered[bucket].append(ob)
+        for proto_ob in getattr(self, "_coll_inst_protos", ()):
+            if proto_ob.type in geom_types and proto_ob.data:
+                is_mod = self._needs_own_geometry_id(proto_ob)
+                bucket = (1 if is_mod else 0) if proto_ob.type == "MESH" else (3 if is_mod else 2)
+                ordered[bucket].append(proto_ob)
         self.sw.open_element("library_geometries")
-        for pass_types in (("MESH",), MESH_CONVERTIBLE_TYPES):
-            for ob in self.export_set:
-                if ob.type in pass_types and ob.data:
-                    self._export_geometry_object(ob)
-            for proto_ob in getattr(self, "_coll_inst_protos", ()):
-                if proto_ob.type in pass_types and proto_ob.data:
-                    self._export_geometry_object(proto_ob)
+        for bucket_obs in ordered:
+            for ob in bucket_obs:
+                self._export_geometry_object(ob)
         self.sw.close_element()
 
     def _create_normals(
@@ -794,11 +804,35 @@ class GeometryMixin:
                 return True
         return False
 
+    def _needs_own_geometry_id(self, ob: Object) -> bool:
+        """Return True when a shared-data object evaluates modifiers into its own unique mesh.
+
+        Applies when ``apply_modifiers`` is on, or for non-MESH convertibles (curves/text/
+        surfaces/metaballs) whose modifiers are always evaluated during mesh conversion.
+        """
+        if not self.settings.use_object_instantiation or ob.data is None:
+            return False
+        if not (self.settings.apply_modifiers or ob.type != "MESH"):
+            return False
+        mesh_counts: dict[int, int] | None = getattr(self, "_mesh_user_counts", None)
+        if mesh_counts is None:
+            geom_types = ("MESH", *MESH_CONVERTIBLE_TYPES)
+            mesh_counts = {}
+            for o in self.export_set:
+                if o.type in geom_types and o.data is not None:
+                    mp = o.data.as_pointer()
+                    mesh_counts[mp] = mesh_counts.get(mp, 0) + 1
+            for o in getattr(self, "_coll_inst_protos", ()):
+                if o.type in geom_types and o.data is not None:
+                    mp = o.data.as_pointer()
+                    mesh_counts[mp] = mesh_counts.get(mp, 0) + 1
+            self._mesh_user_counts = mesh_counts
+        return mesh_counts.get(ob.data.as_pointer(), 0) > 1 and self._has_active_modifiers(ob)
+
     def _get_object_geometry_id(self, ob: Object) -> tuple[str, bool]:
         """Return (geom_id, is_shared_inst) for ``ob`` (#43).
 
-        When ``apply_modifiers`` and ``use_object_instantiation`` are both enabled,
-        linked duplicates with active modifiers get their own geometry ID so they
+        Linked duplicates with active modifiers get their own geometry ID so they
         do not overwrite or share an unmodified sibling's geometry.
         """
         cache: dict[int, tuple[str, bool]] | None = getattr(self, "_object_geom_ids", None)
@@ -816,21 +850,11 @@ class GeometryMixin:
             cache[ptr] = res
             return res
 
-        if self.settings.apply_modifiers:
-            mesh_counts: dict[int, int] | None = getattr(self, "_mesh_user_counts", None)
-            if mesh_counts is None:
-                geom_types = ("MESH", *MESH_CONVERTIBLE_TYPES)
-                mesh_counts = {}
-                for o in self.export_set:
-                    if o.type in geom_types and o.data is not None:
-                        mp = o.data.as_pointer()
-                        mesh_counts[mp] = mesh_counts.get(mp, 0) + 1
-                self._mesh_user_counts = mesh_counts
-            if mesh_counts.get(ob.data.as_pointer(), 0) > 1 and self._has_active_modifiers(ob):
-                base = f"{ob.name}_mod-mesh" if ob.name == ob.data.name else f"{ob.name}-mesh"
-                res = (self.id_map.translate_id(base), False)
-                cache[ptr] = res
-                return res
+        if self._needs_own_geometry_id(ob):
+            preferred = f"{ob.name}_mod" if ob.name == ob.data.name else ob.name
+            res = (self.id_map.translate_geometry_id(("ob", ptr), preferred), False)
+            cache[ptr] = res
+            return res
 
         res = (get_geometry_id(self.id_map, ob, True), True)
         cache[ptr] = res
@@ -924,7 +948,7 @@ class GeometryMixin:
                 )
 
                 for kb in key_blocks[1:]:
-                    morph_id = f"{get_geometry_id(self.id_map, ob, False)}_morph_{self.id_map.translate_id(kb.name)}"
+                    morph_id = get_morph_target_id(self.id_map, ob, kb.name)
                     if morph_id in self.exported_geometries:
                         continue
                     for k, _, _, _, _ in saved_state:
@@ -990,7 +1014,7 @@ class GeometryMixin:
             basis = key_blocks[0]
             use_relative = bool(key.use_relative)
             for kb in key_blocks[1:]:
-                morph_id = f"{get_geometry_id(self.id_map, ob, False)}_morph_{self.id_map.translate_id(kb.name)}"
+                morph_id = get_morph_target_id(self.id_map, ob, kb.name)
                 if morph_id in self.exported_geometries:
                     continue
                 self.exported_geometries.add(morph_id)

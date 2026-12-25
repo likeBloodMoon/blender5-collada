@@ -63,37 +63,38 @@ _TRANSLATE_NAME_MAP = bytes([
 ])
 
 
+def _sanitize_id_name(name: str) -> str:
+    raw = name.encode("utf-8")
+    out = bytearray(len(raw))
+    out[0] = _TRANSLATE_START_NAME_MAP[raw[0]]
+    for i in range(1, len(raw)):
+        out[i] = _TRANSLATE_NAME_MAP[raw[i]]
+    return out.decode("utf-8", errors="surrogateescape")
+
+
 class GlobalIdMap:
     """Port of global_id_map and translate_id() with collision-free IDs across clean and sanitized names (#42)."""
 
     def __init__(self) -> None:
         self._assigned: dict[object, str] = {}
         self._used_ids: set[str] = set()
+        self._geom_assigned: dict[object, str] = {}
+        self._geom_used_ids: set[str] = set()
 
     def clear(self) -> None:
         self._assigned.clear()
         self._used_ids.clear()
+        self._geom_assigned.clear()
+        self._geom_used_ids.clear()
 
-    def translate_keyed_id(self, key: object, preferred_name: str) -> str:
-        """Translate ``preferred_name`` to a unique Collada ID keyed by ``key``.
-
-        Distinct keys (e.g. a MESH named ``'Shared'`` vs a CURVE named ``'Shared'``,
-        or a MESH named ``'Shared_curve'``) never share an ID even if their preferred
-        translated strings match.
-        """
-        if not preferred_name:
-            return preferred_name
-        cached = self._assigned.get(key)
+    def translate_id(self, name: str) -> str:
+        if not name:
+            return name
+        cached = self._assigned.get(name)
         if cached is not None:
             return cached
 
-        raw = preferred_name.encode("utf-8")
-        out = bytearray(len(raw))
-        out[0] = _TRANSLATE_START_NAME_MAP[raw[0]]
-        for i in range(1, len(raw)):
-            out[i] = _TRANSLATE_NAME_MAP[raw[i]]
-        id_translated = out.decode("utf-8", errors="surrogateescape")
-
+        id_translated = _sanitize_id_name(name)
         cand = id_translated
         if cand in self._used_ids:
             suffix = 2
@@ -101,22 +102,47 @@ class GlobalIdMap:
                 suffix += 1
             cand = f"{id_translated}{suffix}"
 
-        self._assigned[key] = cand
+        self._assigned[name] = cand
         self._used_ids.add(cand)
         return cand
 
-    def translate_id(self, name: str) -> str:
-        return self.translate_keyed_id(name, name)
+    def translate_geometry_id(self, key: object, preferred_name: str, *, suffix: str = "-mesh") -> str:
+        """Allocate a unique geometry/morph ID keyed by ``key`` in a dedicated geometry namespace.
+
+        Keeping geometry IDs separate from ``_used_ids`` prevents normal meshes from
+        colliding with their own object node names while ensuring distinct datablocks
+        (local vs library-linked, MESH vs CURVE/FONT/SURFACE/META, or modified copies)
+        never emit duplicate ``<geometry id=...>`` values.
+        """
+        if not preferred_name:
+            return preferred_name
+        cached = self._geom_assigned.get(key)
+        if cached is not None:
+            return cached
+
+        stem = _sanitize_id_name(preferred_name)
+        cand = f"{stem}{suffix}"
+        if cand in self._geom_used_ids:
+            idx = 2
+            while f"{stem}{idx}{suffix}" in self._geom_used_ids:
+                idx += 1
+            cand = f"{stem}{idx}{suffix}"
+
+        self._geom_assigned[key] = cand
+        self._geom_used_ids.add(cand)
+        return cand
 
 
 def get_geometry_id(id_map: GlobalIdMap, ob: Object, use_instantiation: bool = True) -> str:
     if not use_instantiation or ob.data is None:
-        return id_map.translate_id(ob.name) + "-mesh"
-    if ob.type == "MESH":
-        return id_map.translate_id(ob.data.name) + "-mesh"
-    key = (ob.type, ob.data.name)
-    preferred = f"{ob.data.name}_{ob.type.lower()}"
-    return id_map.translate_keyed_id(key, preferred) + "-mesh"
+        return id_map.translate_geometry_id(("ob", ob.as_pointer()), ob.name)
+    preferred = ob.data.name if ob.type == "MESH" else f"{ob.data.name}_{ob.type.lower()}"
+    return id_map.translate_geometry_id(("data", ob.data.as_pointer()), preferred)
+
+
+def get_morph_target_id(id_map: GlobalIdMap, ob: Object, key_name: str) -> str:
+    preferred = f"{_sanitize_id_name(ob.name)}-mesh_morph_{id_map.translate_id(key_name)}"
+    return id_map.translate_geometry_id(("morph", ob.as_pointer(), key_name), preferred, suffix="")
 
 
 def get_light_id(id_map: GlobalIdMap, ob: Object) -> str:

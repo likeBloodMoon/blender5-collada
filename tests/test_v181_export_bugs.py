@@ -181,6 +181,105 @@ def run_bug1():
     print("  PASS bug1_dae_geometry_id_collision")
 
 
+def run_bug1_followup():
+    # Case 1: Default Blender names (Cube/Cube.001 linked + Array mod, Cube.002 with data Cube.001),
+    # Apply Modifiers ON, use_object_instantiation ON.
+    reset()
+    bpy.ops.mesh.primitive_cube_add(location=(0.0, 0.0, 0.0))
+    c0 = bpy.context.active_object
+    c0.name = "Cube"
+    c0.data.name = "Cube"
+
+    c1 = bpy.data.objects.new("Cube.001", c0.data)
+    c1.location = (4.0, 0.0, 0.0)
+    bpy.context.collection.objects.link(c1)
+    arr = c1.modifiers.new(name="Array", type="ARRAY")
+    arr.count = 3
+
+    bpy.ops.mesh.primitive_cube_add(location=(0.0, 4.0, 0.0))
+    c2 = bpy.context.active_object
+    c2.name = "Cube.002"
+    c2.data.name = "Cube.001"
+
+    dae_c1 = os.path.join(tmpdir, "followup_case1.dae")
+    assert bpy.ops.wm.collada_export(
+        filepath=dae_c1, use_object_instantiation=True, apply_modifiers=True
+    ) == {"FINISHED"}
+    gids = geom_ids_in_dae(dae_c1)
+    nmap = node_geom_url_map(dae_c1)
+    assert len(gids) == 3, f"Case 1: expected 3 distinct geometries, got {gids} (map={nmap})"
+    assert nmap["Cube"] == "Cube-mesh", f"Case 1: normal Cube ID changed: {nmap}"
+    assert nmap["Cube.002"] == "Cube_001-mesh", f"Case 1: normal Cube.002 ID changed: {nmap}"
+    assert nmap["Cube.001"] not in ("Cube-mesh", "Cube_001-mesh"), f"Case 1: modified Cube.001 collided: {nmap}"
+
+    reset()
+    assert bpy.ops.wm.collada_import(filepath=dae_c1) == {"FINISHED"}
+    assert len(bpy.data.objects["Cube"].data.vertices) == 8
+    assert len(bpy.data.objects["Cube.001"].data.vertices) == 24
+    assert len(bpy.data.objects["Cube.002"].data.vertices) == 8, (
+        f"Case 1: Cube.002 got wrong mesh with {len(bpy.data.objects['Cube.002'].data.vertices)} verts"
+    )
+    print("  PASS followup_case1_default_names_modified_copy")
+
+    # Case 2: Linked duplicates of a curve, one with Array modifier, Apply Modifiers OFF
+    reset()
+    cv_a = make_bevel_circle("CurvePlain", "SharedCurve", loc=(0.0, 0.0, 0.0))
+    cv_b = bpy.data.objects.new("CurveMod", cv_a.data)
+    cv_b.location = (5.0, 0.0, 0.0)
+    bpy.context.collection.objects.link(cv_b)
+    arr_c = cv_b.modifiers.new(name="Array", type="ARRAY")
+    arr_c.count = 2
+
+    dae_c2 = os.path.join(tmpdir, "followup_case2.dae")
+    assert bpy.ops.wm.collada_export(
+        filepath=dae_c2, use_object_instantiation=True, apply_modifiers=False
+    ) == {"FINISHED"}
+    gids2 = geom_ids_in_dae(dae_c2)
+    nmap2 = node_geom_url_map(dae_c2)
+    assert len(gids2) == 2, f"Case 2: expected 2 distinct geometries, got {gids2} (map={nmap2})"
+    assert nmap2["CurvePlain"] != nmap2["CurveMod"], nmap2
+
+    reset()
+    assert bpy.ops.wm.collada_import(filepath=dae_c2) == {"FINISHED"}
+    n_plain = len(bpy.data.objects["CurvePlain"].data.vertices)
+    n_mod = len(bpy.data.objects["CurveMod"].data.vertices)
+    assert n_mod == n_plain * 2, f"Case 2: expected CurveMod ({n_mod}) == 2 * CurvePlain ({n_plain})"
+    print("  PASS followup_case2_linked_curve_modifier_apply_off")
+
+    # Case 3: Local mesh and library-linked mesh with the same data name ("Cube")
+    lib_blend = os.path.join(tmpdir, "lib_mesh.blend")
+    reset()
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, location=(4.0, 0.0, 0.0))
+    lib_ob = bpy.context.active_object
+    lib_ob.name = "LinkedIco"
+    lib_ob.data.name = "Cube"
+    bpy.ops.wm.save_as_mainfile(filepath=lib_blend)
+
+    reset()
+    bpy.ops.mesh.primitive_cube_add(location=(0.0, 0.0, 0.0))
+    loc_ob = bpy.context.active_object
+    loc_ob.name = "LocalCube"
+    loc_ob.data.name = "Cube"
+    with bpy.data.libraries.load(lib_blend, link=True) as (data_from, data_to):
+        data_to.objects = ["LinkedIco"]
+    for o in data_to.objects:
+        if o is not None:
+            bpy.context.collection.objects.link(o)
+
+    dae_c3 = os.path.join(tmpdir, "followup_case3.dae")
+    assert bpy.ops.wm.collada_export(filepath=dae_c3, use_object_instantiation=True) == {"FINISHED"}
+    gids3 = geom_ids_in_dae(dae_c3)
+    nmap3 = node_geom_url_map(dae_c3)
+    assert len(gids3) == 2, f"Case 3: expected 2 distinct geometries for local+linked 'Cube', got {gids3} (map={nmap3})"
+    assert nmap3["LocalCube"] != nmap3["LinkedIco"], nmap3
+
+    reset()
+    assert bpy.ops.wm.collada_import(filepath=dae_c3) == {"FINISHED"}
+    assert len(bpy.data.objects["LocalCube"].data.vertices) == 8
+    assert len(bpy.data.objects["LinkedIco"].data.vertices) == 42
+    print("  PASS followup_case3_linked_library_same_data_name")
+
+
 def run_bug2():
     # 2a. Cube + bevelled curve exported to .cdae under keep_normals=True/False & apply_modifiers=True/False
     for keep_normals in (True, False):
@@ -255,7 +354,12 @@ def run_bug2():
     flat.data.fill_mode = "NONE"
 
     cdae_nosurf = os.path.join(tmpdir, "bug2d_no_surface.cdae")
-    assert bpy.ops.export_scene.beamng_cdae(filepath=cdae_nosurf) == {"FINISHED"}
+    from io_scene_collada.cdae.exporter import CdaeExporter, CdaeExportSettings
+    cdae_exp = CdaeExporter(bpy.context, CdaeExportSettings(filepath=cdae_nosurf))
+    assert cdae_exp.export_document() is True, cdae_exp.errors
+    assert any("EmptyCurve" in w for w in cdae_exp.warnings), (
+        f"Expected warning naming 'EmptyCurve', got {cdae_exp.warnings}"
+    )
     reset()
     assert bpy.ops.import_scene.beamng_cdae(filepath=cdae_nosurf) == {"FINISHED"}
     good = bpy.data.objects.get("GoodCube")
@@ -265,6 +369,8 @@ def run_bug2():
 
 if mode in ("all", "bug1"):
     run_bug1()
+if mode in ("all", "followup"):
+    run_bug1_followup()
 if mode in ("all", "bug2"):
     run_bug2()
 print("ALL V1.8.1 EXPORT BUG TESTS PASSED")

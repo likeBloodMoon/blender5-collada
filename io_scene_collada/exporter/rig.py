@@ -22,10 +22,10 @@ from ..collada_utils import (
     get_assigned_armature,
     get_bone_property_matrix,
     get_controller_id,
-    get_geometry_id,
     get_joint_sid,
     get_mesh_copy,
     get_morph_controller_id,
+    get_morph_target_id,
     is_leaf_bone,
     is_root_bone,
     matrix_to_dae_flat,
@@ -279,7 +279,7 @@ class RigMixin:
         self.sw.open_element("source", [("id", targets_id)])
         self.sw.open_element("IDREF_array", [("id", targets_arr_id), ("count", fmt_int(len(kbs)))])
         self.sw.append_values(
-            f"{get_geometry_id(self.id_map, ob, False)}_morph_{self.id_map.translate_id(kb.name)}"
+            get_morph_target_id(self.id_map, ob, kb.name)
             for kb in kbs
         )
         self.sw.close_element()

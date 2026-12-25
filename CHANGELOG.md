@@ -6,8 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [1.8.1] - Unreleased
 
-- Fixed: **`.dae` export geometry ID collision across object types** — when a mesh and a curve, text, surface, or metaball share the same datablock name (e.g. `Shared`) with object instancing enabled, they now get distinct Collada geometry IDs instead of silently exporting the first shape twice. Normal mesh IDs stay unchanged even if another mesh is named `Shared_curve`.
-- Fixed: **`.cdae` export dropping curves, texts, surfaces, and metaballs** — `CdaeExporter` now converts curves, texts, NURBS surfaces, and metaballs to meshes (for both `keep_normals=True` and `keep_normals=False`) instead of silently skipping them; curves with no surface geometry are skipped cleanly without breaking the export.
+- Fixed: **`.dae` export geometry ID collisions** — geometry IDs now use their own pointer-keyed uniqueness table, fixing silent shape swaps when (1) a mesh and a curve/text/surface/metaball share a data name, (2) a modified linked duplicate's object name clashes with another mesh's data name (e.g. default `Cube` / `Cube.001` / `Cube.002` with Apply Modifiers on), (3) linked duplicates of a curve/text differ by modifiers when Apply Modifiers is off, or (4) a local mesh and a library-linked mesh share a data name. Normal mesh IDs and shape key morph target IDs remain unchanged.
+- Fixed: **`.cdae` export dropping curves, texts, surfaces, and metaballs** — `CdaeExporter` now converts curves, texts, NURBS surfaces, and metaballs to meshes (for both `keep_normals=True` and `keep_normals=False`) instead of silently skipping them; empty curves with no surface emit a clear warning naming the skipped object without breaking the export.
 
 ## [1.8.0] - 2026-12-25
 
