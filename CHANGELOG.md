@@ -4,10 +4,12 @@ All notable changes to **Collada (DAE) Import/Export for Blender 5.0+** are docu
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.8.1] - Unreleased
+## [1.8.1] - 2026-12-25
 
-- Fixed: **`.dae` export geometry ID collisions** — geometry IDs now use their own pointer-keyed uniqueness table, fixing silent shape swaps when (1) a mesh and a curve/text/surface/metaball share a data name, (2) a modified linked duplicate's object name clashes with another mesh's data name (e.g. default `Cube` / `Cube.001` / `Cube.002` with Apply Modifiers on), (3) linked duplicates of a curve/text differ by modifiers when Apply Modifiers is off, or (4) a local mesh and a library-linked mesh share a data name. Normal mesh IDs and shape key morph target IDs remain unchanged.
-- Fixed: **`.cdae` export dropping curves, texts, surfaces, and metaballs** — `CdaeExporter` now converts curves, texts, NURBS surfaces, and metaballs to meshes (for both `keep_normals=True` and `keep_normals=False`) instead of silently skipping them; empty curves with no surface emit a clear warning naming the skipped object without breaking the export.
+- Fixed: **`.dae` export saving the wrong mesh on name clashes** — objects no longer overwrite each other's geometry when a mesh and a curve/text/surface/metaball share a data name, when a modified linked copy (`Cube.001`) clashes with another mesh's data name, when linked curves differ by modifiers with Apply Modifiers off, or when a local mesh and a linked-library mesh share a data name.
+- Fixed: **`.cdae` export dropping curves, text, surfaces, and metaballs** — they are now converted to meshes on export (with both Keep Normals on and off), and empty curves with no surface print a warning instead of silently vanishing or failing.
+- Fixed: **Duplicate curves, text, and surfaces inside collection instances** — `.dae` export no longer writes instanced curves, text, or surfaces twice on top of each other.
+- Fixed: **Shape key names getting `.001` suffixes on `.dae` import** — two meshes with the same shape key name (e.g. `Big`) now both keep their original key name and slider min/max limits instead of renaming one to `Big.001`.
 
 ## [1.8.0] - 2026-12-25
 

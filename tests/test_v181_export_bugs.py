@@ -367,12 +367,120 @@ def run_bug2():
     print("  PASS bug2_cdae_convertible_types")
 
 
+def run_coll_inst_dedup():
+    # 1. CURVE, FONT, SURFACE and MESH in a collection instance each import as exactly 1 object
+    reset()
+    proto_coll = bpy.data.collections.new("ProtoMix")
+
+    bpy.ops.mesh.primitive_cube_add(location=(0.0, 0.0, 0.0))
+    m_ob = bpy.context.active_object
+    m_ob.name = "MixMesh"
+    for c in list(m_ob.users_collection):
+        c.objects.unlink(m_ob)
+    proto_coll.objects.link(m_ob)
+
+    c_ob = make_bevel_circle("MixCurve", "MixCurveData", loc=(3.0, 0.0, 0.0))
+    for c in list(c_ob.users_collection):
+        c.objects.unlink(c_ob)
+    proto_coll.objects.link(c_ob)
+
+    bpy.ops.object.text_add(location=(6.0, 0.0, 0.0))
+    f_ob = bpy.context.active_object
+    f_ob.name = "MixFont"
+    f_ob.data.body = "A"
+    for c in list(f_ob.users_collection):
+        c.objects.unlink(f_ob)
+    proto_coll.objects.link(f_ob)
+
+    bpy.ops.surface.primitive_nurbs_surface_sphere_add(location=(9.0, 0.0, 0.0))
+    s_ob = bpy.context.active_object
+    s_ob.name = "MixSurf"
+    for c in list(s_ob.users_collection):
+        c.objects.unlink(s_ob)
+    proto_coll.objects.link(s_ob)
+
+    inst_ob = bpy.data.objects.new("InstMix", None)
+    inst_ob.instance_type = "COLLECTION"
+    inst_ob.instance_collection = proto_coll
+    bpy.context.scene.collection.objects.link(inst_ob)
+
+    dae_mix = os.path.join(tmpdir, "coll_inst_mix.dae")
+    assert bpy.ops.wm.collada_export(filepath=dae_mix) == {"FINISHED"}
+    reset()
+    assert bpy.ops.wm.collada_import(filepath=dae_mix) == {"FINISHED"}
+    mesh_obs = [o for o in bpy.data.objects if o.type == "MESH"]
+    assert len(mesh_obs) == 4, (
+        f"Expected 4 mesh objects (1 each for MESH/CURVE/FONT/SURFACE), got {len(mesh_obs)}: {[o.name for o in mesh_obs]}"
+    )
+
+    # 2. Two instances of a collection with two curves -> 4 objects (not 8)
+    reset()
+    curve_coll = bpy.data.collections.new("TwoCurves")
+    for idx in range(2):
+        cv = make_bevel_circle(f"C{idx}", f"CData{idx}", loc=(idx * 3.0, 0.0, 0.0))
+        for c in list(cv.users_collection):
+            c.objects.unlink(cv)
+        curve_coll.objects.link(cv)
+
+    for idx in range(2):
+        ho = bpy.data.objects.new(f"Inst_{idx}", None)
+        ho.location = (0.0, idx * 5.0, 0.0)
+        ho.instance_type = "COLLECTION"
+        ho.instance_collection = curve_coll
+        bpy.context.scene.collection.objects.link(ho)
+
+    dae_two = os.path.join(tmpdir, "coll_inst_two_curves.dae")
+    assert bpy.ops.wm.collada_export(filepath=dae_two) == {"FINISHED"}
+    reset()
+    assert bpy.ops.wm.collada_import(filepath=dae_two) == {"FINISHED"}
+    mesh_obs2 = [o for o in bpy.data.objects if o.type == "MESH"]
+    assert len(mesh_obs2) == 4, (
+        f"Expected 4 mesh objects for 2 instances x 2 curves, got {len(mesh_obs2)}: {[o.name for o in mesh_obs2]}"
+    )
+    print("  PASS coll_inst_dedup")
+
+
+def run_shapekey_name_collision():
+    reset()
+    for idx, nm in enumerate(("CubeA", "CubeB")):
+        bpy.ops.mesh.primitive_cube_add(location=(idx * 4.0, 0.0, 0.0))
+        ob = bpy.context.active_object
+        ob.name = nm
+        ob.data.name = f"{nm}Data"
+        ob.shape_key_add(name="Basis", from_mix=False)
+        kb = ob.shape_key_add(name="Big", from_mix=False)
+        for v in kb.data:
+            v.co.z += 1.0
+        kb.slider_min = -0.5
+        kb.slider_max = 2.5
+        kb.value = 0.75
+
+    dae_sk = os.path.join(tmpdir, "shapekey_shared_name.dae")
+    assert bpy.ops.wm.collada_export(filepath=dae_sk, include_shapekeys=True, use_blender_profile=True) == {"FINISHED"}
+    reset()
+    assert bpy.ops.wm.collada_import(filepath=dae_sk) == {"FINISHED"}
+    for nm in ("CubeA", "CubeB"):
+        ob = bpy.data.objects[nm]
+        assert ob.data.shape_keys is not None, nm
+        kb_names = [k.name for k in ob.data.shape_keys.key_blocks]
+        assert "Big" in kb_names, f"{nm}: expected shape key 'Big', got {kb_names}"
+        kb = ob.data.shape_keys.key_blocks["Big"]
+        assert abs(kb.slider_min - (-0.5)) < 1e-4, f"{nm}: slider_min lost ({kb.slider_min})"
+        assert abs(kb.slider_max - 2.5) < 1e-4, f"{nm}: slider_max lost ({kb.slider_max})"
+        assert abs(kb.value - 0.75) < 1e-4, f"{nm}: value wrong ({kb.value})"
+    print("  PASS shapekey_name_collision")
+
+
 if mode in ("all", "bug1"):
     run_bug1()
 if mode in ("all", "followup"):
     run_bug1_followup()
 if mode in ("all", "bug2"):
     run_bug2()
+if mode in ("all", "coll_inst"):
+    run_coll_inst_dedup()
+if mode in ("all", "shapekey"):
+    run_shapekey_name_collision()
 print("ALL V1.8.1 EXPORT BUG TESTS PASSED")
 '''
 

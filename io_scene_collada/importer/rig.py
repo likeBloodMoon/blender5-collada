@@ -643,7 +643,8 @@ class RigMixin:
                 n_tverts = len(tmesh.vertices)
                 if n_tverts != n_ob_verts and not (extra_src is not None and n_tverts == n_base):
                     continue
-                sk = ob.shape_key_add(name=tmesh.name, from_mix=False)
+                sk_name = self.mesh_names_by_id.get(tid, tmesh.name)
+                sk = ob.shape_key_add(name=sk_name, from_mix=False)
                 co_flat = np.empty(n_tverts * 3, dtype=np.float32)
                 tmesh.vertices.foreach_get("co", co_flat)
                 if n_tverts != n_ob_verts and extra_src is not None:
@@ -651,7 +652,7 @@ class RigMixin:
                     co_flat = np.vstack([co_3d, co_3d[extra_src]]).ravel()
                 sk.data.foreach_set("co", co_flat)
                 raw_co_by_name[sk.name] = co_flat
-                meta = morph.shape_key_meta.get(tmesh.name)
+                meta = morph.shape_key_meta.get(sk_name)
                 if meta is not None:
                     smin, smax, _ = meta
                     if smax >= smin:

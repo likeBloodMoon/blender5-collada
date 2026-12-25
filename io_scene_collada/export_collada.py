@@ -197,6 +197,8 @@ class DocumentExporter(GeometryMixin, MaterialsMixin, RigMixin, AnimationMixin, 
         seen_proto_ptrs: set[int] = {ob.as_pointer() for ob in self.export_set}
         mesh_types = ("MESH", *MESH_CONVERTIBLE_TYPES)
 
+        # Blender lists an instanced curve/text/surface twice: once as itself and once as its mesh.
+        seen_convertibles: set[tuple[object, ...]] = set()
         for inst in self.depsgraph.object_instances:
             if not inst.is_instance or inst.parent is None:
                 continue
@@ -209,6 +211,11 @@ class DocumentExporter(GeometryMixin, MaterialsMixin, RigMixin, AnimationMixin, 
             proto_ob = inst_ob.original
             host_ptr = host_ob.as_pointer()
             rel_mat = host_inv[host_ptr] @ inst.matrix_world.copy()
+            if proto_ob.type != "MESH":
+                inst_key = (host_ptr, proto_ob.as_pointer(), *(round(v, 6) for row in rel_mat for v in row))
+                if inst_key in seen_convertibles:
+                    continue
+                seen_convertibles.add(inst_key)
             self._coll_inst_children.setdefault(host_ptr, []).append((proto_ob, rel_mat))
             p_ptr = proto_ob.as_pointer()
             if p_ptr not in seen_proto_ptrs:

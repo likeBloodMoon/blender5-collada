@@ -47,7 +47,7 @@ from .export_collada import DocumentExporter, ExportSettings
 from .import_collada import DocumentImporter, ImportSettings
 
 # Public add-on integration API version (checked by external add-ons such as Parts Configurator)
-API_VERSION: tuple[int, int, int] = (1, 8, 0)
+API_VERSION: tuple[int, int, int] = (1, 8, 1)
 
 
 _AXIS_ITEMS = (
