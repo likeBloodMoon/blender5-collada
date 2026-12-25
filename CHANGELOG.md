@@ -4,6 +4,11 @@ All notable changes to **Collada (DAE) Import/Export for Blender 5.0+** are docu
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - Unreleased
+
+- Fixed: **`.dae` export geometry ID collision across object types** — when a mesh and a curve, text, surface, or metaball share the same datablock name (e.g. `Shared`) with object instancing enabled, they now get distinct Collada geometry IDs instead of silently exporting the first shape twice. Normal mesh IDs stay unchanged even if another mesh is named `Shared_curve`.
+- Fixed: **`.cdae` export dropping curves, texts, surfaces, and metaballs** — `CdaeExporter` now converts curves, texts, NURBS surfaces, and metaballs to meshes (for both `keep_normals=True` and `keep_normals=False`) instead of silently skipping them; curves with no surface geometry are skipped cleanly without breaking the export.
+
 ## [1.8.0] - 2026-12-25
 
 - Added: **BeamNG JBeam Prop Rest-Pose Placement** — enabled `PLACE_PROPS = True` across full config imports and `wm.collada_beamng_import_part`; explicit props (`baseTranslation`, `baseTranslationGlobal*`, `baseRotationGlobal`) use the JBeam frame while in-place `.dae` props preserve their baked node position and orientation (plus part `nodeRotate*`/`nodeOffset*`/`nodeMove*`, `translationOffset`, and rest-pose dynamic offsets), with Origin ↔ In-Game toggle and `materialOverride` + v1.5 PBR paint attributes working identically to flexbodies

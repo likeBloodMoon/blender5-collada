@@ -456,12 +456,12 @@ class CdaeExporter:
         if saved_arm_poses:
             self.context.view_layer.update()
 
-        # Collect ancestor hierarchy nodes (Empty / Mesh parents)
+        # Collect ancestor hierarchy nodes (Empty / Mesh / convertible parents)
         node_obs_set = set(mesh_obs)
         for ob in list(mesh_obs):
             p = ob.parent
             while p is not None and p not in node_obs_set:
-                if p.type in ("MESH", "EMPTY"):
+                if p.type in ("EMPTY", *mesh_types):
                     node_obs_set.add(p)
                 p = p.parent
 
@@ -590,7 +590,7 @@ class CdaeExporter:
         temp_meshes: list[bpy.types.Mesh] = []
         try:
             for ob in node_obs:
-                if ob.type != "MESH" or ob not in mesh_obs_set:
+                if ob.type not in mesh_types or ob not in mesh_obs_set:
                     continue
                 ni = ob_to_node_idx[ob]
                 # On the default keep_normals=True path, keep quads intact for Blender's viewport
@@ -608,7 +608,11 @@ class CdaeExporter:
                         readonly=True,
                     )
                 else:
-                    needs_tri = self.settings.apply_modifiers or any(p.loop_total > 3 for p in ob.data.polygons)
+                    needs_tri = (
+                        ob.type != "MESH"
+                        or self.settings.apply_modifiers
+                        or any(p.loop_total > 3 for p in ob.data.polygons)
+                    )
                     me_copy, should_remove = get_mesh_copy(
                         depsgraph,
                         ob,

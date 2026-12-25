@@ -70,15 +70,16 @@ def _dedup_float_rows(arr_2d):
 
 class GeometryMixin:
     def _export_geometries(self) -> None:
-        geom_types = ("MESH", *MESH_CONVERTIBLE_TYPES)
+        # Export normal MESH objects before MESH_CONVERTIBLE_TYPES so normal meshes always
+        # claim their unchanged geometry IDs regardless of scene order.
         self.sw.open_element("library_geometries")
-        for ob in self.export_set:
-            if ob.type not in geom_types or not ob.data:
-                continue
-            self._export_geometry_object(ob)
-        for proto_ob in getattr(self, "_coll_inst_protos", ()):
-            if proto_ob.type in geom_types and proto_ob.data:
-                self._export_geometry_object(proto_ob)
+        for pass_types in (("MESH",), MESH_CONVERTIBLE_TYPES):
+            for ob in self.export_set:
+                if ob.type in pass_types and ob.data:
+                    self._export_geometry_object(ob)
+            for proto_ob in getattr(self, "_coll_inst_protos", ()):
+                if proto_ob.type in pass_types and proto_ob.data:
+                    self._export_geometry_object(proto_ob)
         self.sw.close_element()
 
     def _create_normals(
@@ -818,9 +819,10 @@ class GeometryMixin:
         if self.settings.apply_modifiers:
             mesh_counts: dict[int, int] | None = getattr(self, "_mesh_user_counts", None)
             if mesh_counts is None:
+                geom_types = ("MESH", *MESH_CONVERTIBLE_TYPES)
                 mesh_counts = {}
                 for o in self.export_set:
-                    if o.type == "MESH" and o.data is not None:
+                    if o.type in geom_types and o.data is not None:
                         mp = o.data.as_pointer()
                         mesh_counts[mp] = mesh_counts.get(mp, 0) + 1
                 self._mesh_user_counts = mesh_counts

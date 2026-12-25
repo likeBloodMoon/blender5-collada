@@ -67,21 +67,27 @@ class GlobalIdMap:
     """Port of global_id_map and translate_id() with collision-free IDs across clean and sanitized names (#42)."""
 
     def __init__(self) -> None:
-        self._assigned: dict[str, str] = {}
+        self._assigned: dict[object, str] = {}
         self._used_ids: set[str] = set()
 
     def clear(self) -> None:
         self._assigned.clear()
         self._used_ids.clear()
 
-    def translate_id(self, name: str) -> str:
-        if not name:
-            return name
-        cached = self._assigned.get(name)
+    def translate_keyed_id(self, key: object, preferred_name: str) -> str:
+        """Translate ``preferred_name`` to a unique Collada ID keyed by ``key``.
+
+        Distinct keys (e.g. a MESH named ``'Shared'`` vs a CURVE named ``'Shared'``,
+        or a MESH named ``'Shared_curve'``) never share an ID even if their preferred
+        translated strings match.
+        """
+        if not preferred_name:
+            return preferred_name
+        cached = self._assigned.get(key)
         if cached is not None:
             return cached
 
-        raw = name.encode("utf-8")
+        raw = preferred_name.encode("utf-8")
         out = bytearray(len(raw))
         out[0] = _TRANSLATE_START_NAME_MAP[raw[0]]
         for i in range(1, len(raw)):
@@ -95,14 +101,22 @@ class GlobalIdMap:
                 suffix += 1
             cand = f"{id_translated}{suffix}"
 
-        self._assigned[name] = cand
+        self._assigned[key] = cand
         self._used_ids.add(cand)
         return cand
 
+    def translate_id(self, name: str) -> str:
+        return self.translate_keyed_id(name, name)
+
 
 def get_geometry_id(id_map: GlobalIdMap, ob: Object, use_instantiation: bool = True) -> str:
-    geom_name = ob.data.name if use_instantiation else ob.name
-    return id_map.translate_id(geom_name) + "-mesh"
+    if not use_instantiation or ob.data is None:
+        return id_map.translate_id(ob.name) + "-mesh"
+    if ob.type == "MESH":
+        return id_map.translate_id(ob.data.name) + "-mesh"
+    key = (ob.type, ob.data.name)
+    preferred = f"{ob.data.name}_{ob.type.lower()}"
+    return id_map.translate_keyed_id(key, preferred) + "-mesh"
 
 
 def get_light_id(id_map: GlobalIdMap, ob: Object) -> str:
