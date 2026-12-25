@@ -43,13 +43,13 @@ This extension is a full port of Blender 4.5.1's Collada I/O to Python, with the
 
 ## Install
 
-1. Download `collada_io-1.8.0.zip` from [Releases](https://github.com/likeBloodMoon/blender5-collada/releases/latest) (pure Python — works on Windows, Linux, and macOS).
+1. Download `collada_io-1.8.1.zip` from [Releases](https://github.com/likeBloodMoon/blender5-collada/releases/latest) (pure Python — works on Windows, Linux, and macOS).
 2. Drag the `.zip` into Blender, or go to **Edit → Preferences → Get Extensions → ⌄ → Install from Disk…**
 3. **Restart Blender after updating.** Blender keeps the old add-on code loaded until it restarts.
 
 ```bash
 # or from the command line
-blender --command extension install-file -r user_default -e collada_io-1.8.0.zip
+blender --command extension install-file -r user_default -e collada_io-1.8.1.zip
 ```
 
 Every release has a `SHA256SUMS.txt` to verify the download.

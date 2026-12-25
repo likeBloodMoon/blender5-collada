@@ -102,6 +102,7 @@ class DocumentImporter(ArchiveMixin, MaterialsMixin, MeshMixin, RigMixin, Animat
         self.cameras_by_id: dict[str, bpy.types.Camera] = {}
         self.lights_by_id: dict[str, bpy.types.Light] = {}
         self.meshes_by_id: dict[str, Mesh] = {}
+        self.mesh_names_by_id: dict[str, str] = {}
         self.mesh_mat_prims: dict[str, dict[str, np.ndarray]] = {}
         self.mesh_sym_slots: dict[str, dict[str, int]] = {}
         self.mesh_extra_vert_src: dict[str, np.ndarray] = {}

@@ -4,6 +4,13 @@ All notable changes to **Collada (DAE) Import/Export for Blender 5.0+** are docu
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-25
+
+- Fixed: **`.dae` export saving the wrong mesh on name clashes** — objects no longer overwrite each other's geometry when a mesh and a curve/text/surface/metaball share a data name, when a modified linked copy (`Cube.001`) clashes with another mesh's data name, when linked curves differ by modifiers with Apply Modifiers off, or when a local mesh and a linked-library mesh share a data name.
+- Fixed: **`.cdae` export dropping curves, text, surfaces, and metaballs** — they are now converted to meshes on export (with both Keep Normals on and off), and empty curves with no surface print a warning instead of silently vanishing or failing.
+- Fixed: **Duplicate curves, text, and surfaces inside collection instances** — `.dae` export no longer writes instanced curves, text, or surfaces twice on top of each other.
+- Fixed: **Shape key names getting `.001` suffixes on `.dae` import** — two meshes with the same shape key name (e.g. `Big`) now both keep their original key name and slider min/max limits instead of renaming one to `Big.001`.
+
 ## [1.8.0] - 2026-12-25
 
 - Added: **BeamNG JBeam Prop Rest-Pose Placement** — enabled `PLACE_PROPS = True` across full config imports and `wm.collada_beamng_import_part`; explicit props (`baseTranslation`, `baseTranslationGlobal*`, `baseRotationGlobal`) use the JBeam frame while in-place `.dae` props preserve their baked node position and orientation (plus part `nodeRotate*`/`nodeOffset*`/`nodeMove*`, `translationOffset`, and rest-pose dynamic offsets), with Origin ↔ In-Game toggle and `materialOverride` + v1.5 PBR paint attributes working identically to flexbodies

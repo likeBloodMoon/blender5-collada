@@ -980,6 +980,7 @@ class MeshMixin:
 
         me.update()
         self.meshes_by_id[geom_id] = me
+        self.mesh_names_by_id[geom_id] = geom_name
         self.mesh_mat_prims[geom_id] = mat_prims
         # #75: Parse non-bone vertex groups from Blender <extra>
         if geom_extras and "vertex_groups" in geom_extras:

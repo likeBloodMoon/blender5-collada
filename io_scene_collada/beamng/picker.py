@@ -1063,7 +1063,7 @@ def execute_beamng_import(
     root_coll["beamng_config"] = ce.name
     root_coll["beamng_source_pc"] = ce.path
     root_coll["beamng_source_path"] = src.path
-    root_coll["beamng_api_version"] = "1.8.0"
+    root_coll["beamng_api_version"] = "1.8.1"
     if res.resolved_vars:
         try:
             root_coll["beamng_resolved_vars"] = json.dumps(res.resolved_vars, default=str)
