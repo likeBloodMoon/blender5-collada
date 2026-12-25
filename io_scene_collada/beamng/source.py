@@ -613,27 +613,41 @@ def resolve_beamng_install_common(install_dir: str) -> tuple[str | None, bool]:
     return None, False
 
 
+_DETECT_CACHE: dict[str, tuple[bool, str]] = {}
+
+
+def clear_detect_cache() -> None:
+    _DETECT_CACHE.clear()
+
+
 def detect_beamng_install(install_dir: str) -> tuple[bool, str]:
-    """Validate a BeamNG install folder and return (ok, human_status) (#15)."""
+    """Validate a BeamNG install folder and return (ok, human_status) (#15, cached per path #95)."""
     if not install_dir or not install_dir.strip():
         return False, "Not set (uses common.zip next to opened vehicle archives)"
     base = os.path.abspath(install_dir.strip())
+    cached = _DETECT_CACHE.get(base)
+    if cached is not None:
+        return cached
     if not os.path.isdir(base):
-        return False, "Folder does not exist"
+        res = (False, "Folder does not exist")
+        _DETECT_CACHE[base] = res
+        return res
     c_path, _ = resolve_beamng_install_common(base)
     if c_path is None:
-        return False, "common.zip not found under content/vehicles/ or vehicles/"
+        res = (False, "common.zip not found under content/vehicles/ or vehicles/")
+        _DETECT_CACHE[base] = res
+        return res
     ver = ""
-    for vname in ("version.txt", "integrity.json"):
-        vpath = os.path.join(base, vname)
-        if os.path.isfile(vpath) and vname == "version.txt":
-            try:
-                with open(vpath, encoding="utf-8", errors="replace") as f:
-                    ver = f.readline().strip()
-            except OSError:
-                pass
-            break
-    return True, (f"Detected BeamNG.drive {ver}" if ver else f"Found {os.path.basename(c_path)}")
+    vpath = os.path.join(base, "version.txt")
+    if os.path.isfile(vpath):
+        try:
+            with open(vpath, encoding="utf-8", errors="replace") as f:
+                ver = f.readline().strip()
+        except OSError:
+            pass
+    res = (True, (f"Detected BeamNG.drive {ver}" if ver else f"Found {os.path.basename(c_path)}"))
+    _DETECT_CACHE[base] = res
+    return res
 
 
 def source_cache_count() -> int:

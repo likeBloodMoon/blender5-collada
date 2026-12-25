@@ -128,10 +128,11 @@ In this order. The module each fix lands in is in brackets.
 - *Fixes wheels, tires, hubs, brakes and most body parts.*
 
 ## 1.8 — Props + materials in
-- Prop frame from `idRef` / `idX` / `idY`, plus `baseRotation`, `baseTranslation` (fraction or metres), `baseTranslationGlobal` and `baseRotationGlobal`. Props are placed in their rest pose.
-- *Fixes steering wheels, gauges, needles, pedals and shifters.*
-- Light props are skipped, or optionally created as Blender lights.
-- **v1.5 PBR material import**: `Stages[0..3]` become a node group with baseColor, roughness, metallic, normal, AO, clearCoat, opacity, emissive and the color palette. `.pc` paint colors are applied.
+- [x] Prop frame from `idRef` / `idX` / `idY`, plus `baseRotation`, `baseTranslation` (metres, verified on stock vehicles), `baseTranslationGlobal*` and `baseRotationGlobal` (verified Torque3D `Rx(-x) @ Rz(-z) @ Ry(-y)`), dynamic rest-pose `rotation`/`translation` (`translationUseMeters`, `translationGlobal`). In-place `.dae` props preserve baked position/rotation plus node transforms.
+- [x] *Fixes steering wheels, gauges, needles, pedals and shifters.*
+- [x] Light props (`SPOTLIGHT`/`POINTLIGHT`) are skipped by default, or optionally created as Blender `SPOT`/`POINT` lights (`beamng_import_lights`).
+- [x] **v1.5 PBR material import**: `Stages[0..3]` become a node group with baseColor, roughness, metallic, normal, AO, clearCoat, opacity, emissive and the color palette. `.pc` paint colors are applied (including on placed props and linked duplicates).
+- [x] GitHub issues `#83`–`#95` and `#60` legacy decomposed import toggle fixed.
 
 ## 1.9 — Report, validation, materials out (release candidate)
 - **Vehicle report**: missing and unused meshes, unresolved node groups, flexbodies likely to give "VY node not found", duplicate node positions, parts still at the origin that the jbeam places elsewhere.
@@ -221,3 +222,5 @@ Every open issue, and where it lands.
 | #21 | Troubleshooting docs | Alongside 1.6 |
 | #23 | extensions.blender.org listing | Distribution |
 | #24 | Benchmark page | Distribution |
+| #60 | Decomposed transform order (+ 4.5.1 import toggle) | 1.7.0 / 1.8.0 |
+| #83–#95 | `.cdae` empty mesh, texture copy ext, missing/UDIM refs, picker props, O(N²) select, slot/instance/depth caps, shear, color overflow, expr overflow, zip drop, install-detect cache | 1.8.0 |

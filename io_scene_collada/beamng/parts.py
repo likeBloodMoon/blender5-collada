@@ -106,6 +106,7 @@ class PartDef:
     title: str = ""
     slots: list[SlotDef] = field(default_factory=list)
     meshes: list[MeshRef] = field(default_factory=list)
+    light_props: list[MeshRef] = field(default_factory=list)
     nodes: list[NodeDef] = field(default_factory=list)
     beams: list[BeamDef] = field(default_factory=list)
     wheel_groups: list[WheelGroupDef] = field(default_factory=list)
@@ -228,7 +229,7 @@ def _vec3_differs(val: Any, default_xyz: tuple[float, float, float], eps: float 
             try:
                 if abs(float(comp) - target) > eps:
                     return True
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return True
         return False
     if isinstance(val, (list, tuple)):
@@ -241,7 +242,7 @@ def _vec3_differs(val: Any, default_xyz: tuple[float, float, float], eps: float 
             try:
                 if abs(float(comp) - target) > eps:
                     return True
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return True
         return False
     return False
@@ -358,19 +359,31 @@ def extract_part_def(part_name: str, part_data: dict[str, Any], source_file: str
                         raw_row=row,
                     )
                 )
+    light_props: list[MeshRef] = []
     if isinstance(part_data.get("props"), list):
         for row, mods in parse_jbeam_table(part_data["props"]):
             m = row.get("mesh")
-            if isinstance(m, str) and m and m not in _NON_MESH_PROPS:
-                meshes.append(
-                    MeshRef(
-                        kind="prop",
-                        mesh=m,
-                        is_expr=m.startswith("$"),
-                        modifiers=mods,
-                        raw_row=row,
+            if isinstance(m, str) and m:
+                if m in _NON_MESH_PROPS:
+                    light_props.append(
+                        MeshRef(
+                            kind="light",
+                            mesh=m,
+                            is_expr=False,
+                            modifiers=mods,
+                            raw_row=row,
+                        )
                     )
-                )
+                else:
+                    meshes.append(
+                        MeshRef(
+                            kind="prop",
+                            mesh=m,
+                            is_expr=m.startswith("$"),
+                            modifiers=mods,
+                            raw_row=row,
+                        )
+                    )
 
     nodes: list[NodeDef] = []
     if isinstance(part_data.get("nodes"), list):
@@ -487,6 +500,7 @@ def extract_part_def(part_name: str, part_data: dict[str, Any], source_file: str
         title=title,
         slots=slots,
         meshes=meshes,
+        light_props=light_props,
         nodes=nodes,
         beams=beams,
         wheel_groups=wheel_groups,

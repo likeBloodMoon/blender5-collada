@@ -298,6 +298,44 @@ class CdaeImporter:
             self.errors.append(f"Failed to read .cdae file: {exc}")
             return False
 
+        # Snapshot existing datablocks so unexpected failures roll back partial imports (#83)
+        pre_objects = set(bpy.data.objects)
+        pre_meshes = set(bpy.data.meshes)
+        pre_armatures = set(bpy.data.armatures)
+        pre_materials = set(bpy.data.materials)
+        pre_images = set(bpy.data.images)
+        pre_collections = set(bpy.data.collections)
+        self._created_objects: list = []
+        try:
+            return self._import_shape(shape)
+        except Exception as exc:
+            import traceback
+
+            traceback.print_exc()
+            for ob in list(bpy.data.objects):
+                if ob not in pre_objects:
+                    try:
+                        bpy.data.objects.remove(ob, do_unlink=True)
+                    except Exception:
+                        pass
+            for data_coll, pre_set in (
+                (bpy.data.meshes, pre_meshes),
+                (bpy.data.armatures, pre_armatures),
+                (bpy.data.materials, pre_materials),
+                (bpy.data.images, pre_images),
+                (bpy.data.collections, pre_collections),
+            ):
+                for item in list(data_coll):
+                    if item not in pre_set:
+                        try:
+                            data_coll.remove(item)
+                        except Exception:
+                            pass
+            self.errors.append(f"Import failed: {exc}")
+            return False
+
+    def _import_shape(self, shape: CdaeShape) -> bool:
+
         self.warnings.extend(shape.warnings)
         self.infos.extend(shape.infos)
         if shape.num_sequences > 0:
@@ -640,7 +678,7 @@ class CdaeImporter:
             ob_empty.empty_display_size = _empty_display_size(i)
             self.target_collection.objects.link(ob_empty)
             ob_empty.matrix_basis = local_mats[i]
-            ob_empty.select_set(True)
+            self._created_objects.append(ob_empty)
             node_objects[i] = ob_empty
 
         # Build mesh objects
@@ -698,6 +736,18 @@ class CdaeImporter:
                 ob.parent = node_objects[ni]
             else:
                 self.root_objects.append(ob)
+
+        # Batch selection & active update once to avoid O(N^2) view-layer resyncs (#87)
+        if self._created_objects:
+            for ob in self._created_objects:
+                try:
+                    ob.select_set(True)
+                except RuntimeError:
+                    pass
+            try:
+                self.view_layer.objects.active = self._created_objects[-1]
+            except RuntimeError:
+                pass
 
         self.view_layer.update()
         from ..collada_utils import check_target_collection_visibility
@@ -771,8 +821,7 @@ class CdaeImporter:
 
         ob = bpy.data.objects.new(name=obj_name, object_data=me)
         target_coll.objects.link(ob)
-        ob.select_set(True)
-        self.view_layer.objects.active = ob
+        self._created_objects.append(ob)
 
         node_idx = int(obj["node_index"])
         if c_mesh.mesh_type == MESH_TYPE_SKIN and ob_armature is not None:
@@ -925,7 +974,8 @@ class CdaeImporter:
 
         total_faces = len(tris)
         if total_faces == 0:
-            return None, old_to_new
+            self.infos.append(f"Mesh '{mesh_name}' has no faces left after merging/filtering; skipped")
+            return None, old_to_new, extra_src
         total_loops = total_faces * 3
 
         me = bpy.data.meshes.new(name=mesh_name)
@@ -1010,6 +1060,7 @@ class CdaeImporter:
         arm_data = bpy.data.armatures.new(name="Armature")
         ob_arm = bpy.data.objects.new(name="Armature", object_data=arm_data)
         self.target_collection.objects.link(ob_arm)
+        self._created_objects.append(ob_arm)
         self.view_layer.objects.active = ob_arm
         ob_arm.select_set(True)
 

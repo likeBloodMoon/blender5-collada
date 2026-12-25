@@ -294,6 +294,7 @@ class BeamngMaterialSpec:
         "is_v15",
         "stages",
         "translucent",
+        "translucent_blend_op",
         "alpha_test",
         "alpha_ref",
         "double_sided",
@@ -306,6 +307,7 @@ class BeamngMaterialSpec:
         is_v15: bool = False,
         stages: list[BeamngStageSpec] | None = None,
         translucent: bool = False,
+        translucent_blend_op: str = "",
         alpha_test: bool = False,
         alpha_ref: float = 0.5,
         double_sided: bool = False,
@@ -314,6 +316,7 @@ class BeamngMaterialSpec:
         self.is_v15 = is_v15
         self.stages: list[BeamngStageSpec] = stages if stages is not None else []
         self.translucent = translucent
+        self.translucent_blend_op = translucent_blend_op
         self.alpha_test = alpha_test
         self.alpha_ref = alpha_ref
         self.double_sided = double_sided
@@ -513,6 +516,10 @@ def _parse_single_spec(name: str, entry: dict[str, Any]) -> BeamngMaterialSpec |
 
     s0 = stages_raw[0]
     translucent = _first_bool(entry, "translucent") or _first_bool(s0, "translucent")
+    raw_blend = entry.get("translucentBlendOp")
+    if not isinstance(raw_blend, str) or not raw_blend.strip():
+        raw_blend = s0.get("translucentBlendOp")
+    translucent_blend_op = raw_blend.strip() if isinstance(raw_blend, str) else ""
     alpha_test = _first_bool(entry, "alphaTest") or _first_bool(s0, "alphaTest")
     double_sided = _first_bool(entry, "doubleSided") or _first_bool(s0, "doubleSided")
 
@@ -531,6 +538,7 @@ def _parse_single_spec(name: str, entry: dict[str, Any]) -> BeamngMaterialSpec |
         is_v15=True,
         stages=parsed_stages,
         translucent=translucent,
+        translucent_blend_op=translucent_blend_op,
         alpha_test=alpha_test,
         alpha_ref=alpha_ref,
         double_sided=double_sided,

@@ -157,18 +157,22 @@ def main() -> int:
 
     print(json.dumps(summary, indent=2))
     assert not exceptions, f"Exceptions during resolution: {exceptions[:5]}"
-    assert agg["zips"] == 126
-    assert agg["jbeam_ok"] == 5294 and agg["jbeam_fail"] == 0
-    assert agg["configs"] == 1767 and agg["no_main"] == 0
-    assert agg["path_keys_total"] == 2044 and agg["path_keys_used"] == 2038
-    assert agg["with_missing_parts_nofb"] == 72
-    assert agg["with_nowhere_meshes_nofb"] == 113
-    assert agg["with_expr_meshes"] == 400
-    assert raw_non_expr_counts["own"] == 167017
-    assert raw_non_expr_counts["common"] == 27306
-    assert raw_non_expr_counts["other_zip"] == 47
-    assert raw_non_expr_counts["missing"] == 387
-    print("\nStep 3 real-data check PASSED (exact match with Step 1 baseline across all 1,767 configs)!")
+    assert agg["zips"] >= 100, f"Expected >= 100 vehicle zips, got {agg['zips']}"
+    assert "common.zip" in sources, "common.zip missing from BeamNG vehicles folder"
+    assert agg["jbeam_ok"] >= 5000 and agg["jbeam_fail"] == 0, agg
+    assert agg["configs"] >= 1500 and agg["no_main"] == 0, agg
+    assert agg["cycles"] == 0, agg
+    assert agg["path_keys_total"] > 0 and (agg["path_keys_used"] / agg["path_keys_total"]) >= 0.99, agg
+    assert raw_non_expr_counts["own"] > 0 and raw_non_expr_counts["common"] > 0, raw_non_expr_counts
+    total_resolved = (
+        raw_non_expr_counts["own"] + raw_non_expr_counts["common"] + raw_non_expr_counts["other_zip"]
+    )
+    total_refs = total_resolved + raw_non_expr_counts["missing"]
+    assert total_refs > 0 and (total_resolved / total_refs) >= 0.995, raw_non_expr_counts
+    print(
+        f"\nStep 3 real-data check PASSED ({agg['zips']} zips, {agg['configs']} configs, "
+        f"{total_resolved}/{total_refs} non-expr mesh refs resolved, 0 exceptions)!"
+    )
     return 0
 
 

@@ -28,6 +28,7 @@ from .parts import (
 
 _NODE_TRANSFORM_KEY_RE = re.compile(r"^(nodeRotate|nodeOffset|nodeMove)(\d*)$")
 _SLOT_FLEX_MOD_KEYS = frozenset({"pos", "rot", "scale", "materialOverride"})
+MAX_RESOLVED_PARTS = 5000
 
 
 def _merge_slot_flex_opts(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
@@ -139,6 +140,49 @@ def _merge_node_transform_opts(base: dict[str, Any], extra: dict[str, Any]) -> d
     return out
 
 
+def _safe_eval_float(
+    val: Any,
+    vars_dict: dict[str, Any],
+    components_dict: dict[str, Any],
+    warnings: list[str] | None,
+    default: float = 0.0,
+) -> float:
+    """Safely evaluate a JBeam numeric value or expression to a finite float.
+
+    Returns ``default`` and appends a warning on overflow or non-finite values.
+    """
+    if val is None or val == "":
+        return default
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        try:
+            f = float(val)
+        except OverflowError:
+            if warnings is not None:
+                warnings.append(f"Numeric value {val!r} overflowed float range; using {default}")
+            return default
+        if not math.isfinite(f):
+            if warnings is not None:
+                warnings.append(f"Non-finite numeric value {val!r}; using {default}")
+            return default
+        return f
+    num, w = eval_modifier_expr(val, vars_dict, components_dict)
+    if w and warnings is not None:
+        warnings.append(w)
+    if num is None:
+        return default
+    try:
+        f = float(num)
+    except OverflowError:
+        if warnings is not None:
+            warnings.append(f"Evaluated value {val!r} overflowed float range; using {default}")
+        return default
+    if not math.isfinite(f):
+        if warnings is not None:
+            warnings.append(f"Evaluated value {val!r} is not finite; using {default}")
+        return default
+    return f
+
+
 def _eval_node_transform_opts(
     opts: dict[str, Any],
     vars_dict: dict[str, Any],
@@ -157,14 +201,7 @@ def _eval_node_transform_opts(
     moves: dict[int, tuple[float, float, float]] = {}
 
     def _ev_f(val: Any, default: float = 0.0) -> float:
-        if val is None or val == "":
-            return default
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return float(val)
-        num, w = eval_modifier_expr(val, vars_dict, components_dict)
-        if w:
-            warnings.append(w)
-        return default if num is None else float(num)
+        return _safe_eval_float(val, vars_dict, components_dict, warnings, default)
 
     for key, val in opts.items():
         m = _NODE_TRANSFORM_KEY_RE.match(key)
@@ -293,7 +330,53 @@ def _rot3_z(rad: float) -> tuple[tuple[float, float, float], tuple[float, float,
     return ((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0))
 
 
-def compute_prop_transform_pure(
+@dataclass
+class PropPlacement:
+    """Resolved BeamNG prop rest-pose placement (pure Python, no bpy)."""
+
+    pos: tuple[float, float, float]
+    rot_mat3: tuple[float, ...]
+    has_explicit_pos: bool
+    has_explicit_rot: bool
+    delta_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    dyn_rot_mat3: tuple[float, ...] | None = None
+    node_rotates: dict[int, tuple[float, float, float, float, float, float]] = field(default_factory=dict)
+    node_offsets: dict[int, tuple[float, float, float]] = field(default_factory=dict)
+    node_moves: dict[int, tuple[float, float, float]] = field(default_factory=dict)
+
+
+def _translation_world_to_prop_axis(
+    trans: tuple[float, float, float],
+    ref_pos: tuple[float, float, float],
+    ref_x_pos: tuple[float, float, float],
+    ref_y_pos: tuple[float, float, float],
+) -> tuple[float, float, float] | None:
+    """Convert global translation vector into prop basis coordinates (matches meshs.lua:12-26)."""
+    nx = (ref_x_pos[0] - ref_pos[0], ref_x_pos[1] - ref_pos[1], ref_x_pos[2] - ref_pos[2])
+    ny = (ref_y_pos[0] - ref_pos[0], ref_y_pos[1] - ref_pos[1], ref_y_pos[2] - ref_pos[2])
+    nz_raw = (
+        ny[1] * nx[2] - ny[2] * nx[1],
+        ny[2] * nx[0] - ny[0] * nx[2],
+        ny[0] * nx[1] - ny[1] * nx[0],
+    )
+    lz = math.sqrt(nz_raw[0] * nz_raw[0] + nz_raw[1] * nz_raw[1] + nz_raw[2] * nz_raw[2])
+    if lz <= 1e-8:
+        return None
+    nz = (nz_raw[0] / lz, nz_raw[1] / lz, nz_raw[2] / lz)
+    yz = (ny[1] * nz[2] - ny[2] * nz[1], ny[2] * nz[0] - ny[0] * nz[2], ny[0] * nz[1] - ny[1] * nz[0])
+    zx = (nz[1] * nx[2] - nz[2] * nx[1], nz[2] * nx[0] - nz[0] * nx[2], nz[0] * nx[1] - nz[1] * nx[0])
+    xy = (nx[1] * ny[2] - nx[2] * ny[1], nx[2] * ny[0] - nx[0] * ny[2], nx[0] * ny[1] - nx[1] * ny[0])
+    det = nx[0] * yz[0] + nx[1] * yz[1] + nx[2] * yz[2]
+    if abs(det) <= 1e-10:
+        return None
+    return (
+        (trans[0] * yz[0] + trans[1] * yz[1] + trans[2] * yz[2]) / det,
+        (trans[0] * zx[0] + trans[1] * zx[1] + trans[2] * zx[2]) / det,
+        (trans[0] * xy[0] + trans[1] * xy[1] + trans[2] * xy[2]) / det,
+    )
+
+
+def compute_prop_placement_pure(
     raw_row: dict[str, Any],
     modifiers: dict[str, Any],
     nodes_by_id: dict[str, ResolvedNode],
@@ -304,20 +387,19 @@ def compute_prop_transform_pure(
     node_offsets: dict[int, tuple[float, float, float]] | None = None,
     node_moves: dict[int, tuple[float, float, float]] | None = None,
     warnings: list[str] | None = None,
-) -> tuple[tuple[float, float, float], tuple[float, ...]] | None:
-    """Compute BeamNG JBeam prop rest-pose ``(world_pos, rot_mat3_flat9)`` (matches meshs.lua).
+) -> PropPlacement | None:
+    """Compute BeamNG JBeam prop rest-pose placement (matches meshs.lua + stock vehicle data).
 
-    Returns ``None`` when required ref nodes (``idRef:``, ``idX:``, ``idY:``) are missing or degenerate.
+    Distinguishes explicit placement (``baseTranslation`` / ``baseTranslationGlobal*`` /
+    ``baseRotationGlobal``) from in-place-modelled props whose baked ``.dae`` node position
+    and orientation should be preserved (shifted only by ``nodeRotate*``/``nodeOffset*``/
+    ``nodeMove*``, ``translationOffset``, and rest-pose dynamic offsets).
+
+    Returns ``None`` when required ref nodes (``idRef:``, ``idX:``, ``idY:``) are missing or
+    degenerate (and no global ``baseTranslationGlobal*`` + ``baseRotationGlobal`` pair is given).
     """
     def _ev_f(val: Any, default: float = 0.0) -> float:
-        if val is None or val == "":
-            return default
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return float(val)
-        num, w = eval_modifier_expr(val, vars_dict, components_dict)
-        if w and warnings is not None:
-            warnings.append(w)
-        return default if num is None else float(num)
+        return _safe_eval_float(val, vars_dict, components_dict, warnings, default)
 
     def _ev_vec(d: Any) -> tuple[float, float, float]:
         if not isinstance(d, dict):
@@ -340,6 +422,7 @@ def compute_prop_transform_pure(
         or raw_row.get("baseTranslationGlobalElastic")
         or raw_row.get("baseTranslationGlobalRigid")
     )
+    bt_raw = mods.get("baseTranslation") if isinstance(mods.get("baseTranslation"), dict) else raw_row.get("baseTranslation")
     brg_raw = mods.get("baseRotationGlobal") or raw_row.get("baseRotationGlobal")
 
     id_ref = _ev_nid("idRef:")
@@ -390,8 +473,15 @@ def compute_prop_transform_pure(
     if not has_basis and not (isinstance(btg_raw, dict) and isinstance(brg_raw, dict)):
         return None
 
-    # 1. Rest-pose position
-    if isinstance(btg_raw, dict):
+    has_btg = isinstance(btg_raw, dict)
+    has_bt = isinstance(bt_raw, dict)
+    has_brg = isinstance(brg_raw, dict)
+    has_explicit_pos = has_btg or has_bt
+    has_explicit_rot = has_brg or has_btg or has_bt
+
+    # 1. Rest-pose base position
+    delta_x = delta_y = delta_z = 0.0
+    if has_btg:
         gx, gy, gz = _ev_vec(btg_raw)
         prop_pos, _ = apply_node_transforms_pure(
             gx, gy, gz,
@@ -399,35 +489,39 @@ def compute_prop_transform_pure(
             node_offsets=node_offsets,
             node_moves=node_moves,
         )
-    else:
+    elif has_bt:
         assert n_ref is not None
         pr = n_ref.pos
-        bt_raw = mods.get("baseTranslation") if isinstance(mods.get("baseTranslation"), dict) else raw_row.get("baseTranslation")
-        if isinstance(bt_raw, dict):
-            btx, bty, btz = _ev_vec(bt_raw)
-            prop_pos = (
-                pr[0] + btx * nx[0] + bty * ny[0] + btz * nz[0],
-                pr[1] + btx * nx[1] + bty * ny[1] + btz * nz[1],
-                pr[2] + btx * nx[2] + bty * ny[2] + btz * nz[2],
-            )
-        else:
-            prop_pos = pr
+        btx, bty, btz = _ev_vec(bt_raw)
+        # Empirically verified on stock vehicles (pickup, md_series): baseTranslation uses unit meters
+        prop_pos = (
+            pr[0] + btx * nx[0] + bty * ny[0] + btz * nz[0],
+            pr[1] + btx * nx[1] + bty * ny[1] + btz * nz[1],
+            pr[2] + btx * nx[2] + bty * ny[2] + btz * nz[2],
+        )
+    else:
+        assert n_ref is not None
+        prop_pos = n_ref.pos
 
     to_raw = mods.get("translationOffset") if isinstance(mods.get("translationOffset"), dict) else raw_row.get("translationOffset")
     if has_basis and isinstance(to_raw, dict):
         tox, toy, toz = _ev_vec(to_raw)
-        prop_pos = (
-            prop_pos[0] + tox * nx[0] + toy * ny[0] + toz * nz[0],
-            prop_pos[1] + tox * nx[1] + toy * ny[1] + toz * nz[1],
-            prop_pos[2] + tox * nx[2] + toy * ny[2] + toz * nz[2],
-        )
+        ox = tox * nx[0] + toy * ny[0] + toz * nz[0]
+        oy = tox * nx[1] + toy * ny[1] + toz * nz[1]
+        oz = tox * nx[2] + toy * ny[2] + toz * nz[2]
+        prop_pos = (prop_pos[0] + ox, prop_pos[1] + oy, prop_pos[2] + oz)
+        delta_x += ox
+        delta_y += oy
+        delta_z += oz
 
     # 2. Rest-pose base rotation
-    if isinstance(brg_raw, dict):
+    if has_brg:
         grx, gry, grz = _ev_vec(brg_raw)
+        # Verified against 26 stock BeamNG props (median error 0.13° vs 35.1°):
+        # Torque3D YZX intrinsic maps to column-vector Rx(-x) @ Rz(-z) @ Ry(-y) = (Ry(y)@Rz(z)@Rx(x))^T
         r_base = _mat3_mul(
-            _mat3_mul(_rot3_y(math.radians(gry)), _rot3_z(math.radians(grz))),
-            _rot3_x(math.radians(grx)),
+            _mat3_mul(_rot3_x(math.radians(-grx)), _rot3_z(math.radians(-grz))),
+            _rot3_y(math.radians(-gry)),
         )
     else:
         br_raw = mods.get("baseRotation") if isinstance(mods.get("baseRotation"), dict) else raw_row.get("baseRotation")
@@ -444,17 +538,30 @@ def compute_prop_transform_pure(
     p_max = _ev_f(raw_row.get("max"), 100.0)
     p_offset = _ev_f(raw_row.get("offset"), 0.0)
     data_val = min(max(0.0, p_min), p_max) + p_offset
+    dyn_rot_flat9: tuple[float, ...] | None = None
     if abs(data_val) > 1e-8:
         rot_raw = raw_row.get("rotation")
         if isinstance(rot_raw, dict):
             rx, ry, rz = _ev_vec(rot_raw)
             if abs(rx) > 1e-8 or abs(ry) > 1e-8 or abs(rz) > 1e-8:
+                # meshs.lua:155: prop rotation euler order is -X -Z -Y intrinsic
                 r_dyn = _mat3_mul(
-                    _mat3_mul(_rot3_y(math.radians(ry * data_val)), _rot3_z(math.radians(rz * data_val))),
-                    _rot3_x(math.radians(rx * data_val)),
+                    _mat3_mul(_rot3_y(math.radians(-ry * data_val)), _rot3_z(math.radians(-rz * data_val))),
+                    _rot3_x(math.radians(-rx * data_val)),
                 )
                 r_base = _mat3_mul(r_base, r_dyn)
+                dyn_rot_flat9 = (
+                    r_dyn[0][0], r_dyn[0][1], r_dyn[0][2],
+                    r_dyn[1][0], r_dyn[1][1], r_dyn[1][2],
+                    r_dyn[2][0], r_dyn[2][1], r_dyn[2][2],
+                )
         trans_raw = raw_row.get("translation")
+        tg_raw = raw_row.get("translationGlobal")
+        if has_basis and isinstance(tg_raw, dict) and n_ref is not None and n_x is not None and n_y is not None:
+            tg = _ev_vec(tg_raw)
+            conv = _translation_world_to_prop_axis(tg, n_ref.pos, n_x.pos, n_y.pos)
+            if conv is not None:
+                trans_raw = {"x": conv[0], "y": conv[1], "z": conv[2]}
         if has_basis and isinstance(trans_raw, dict):
             tx, ty, tz = _ev_vec(trans_raw)
             if abs(tx) > 1e-8 or abs(ty) > 1e-8 or abs(tz) > 1e-8:
@@ -462,18 +569,87 @@ def compute_prop_transform_pure(
                     bx_v, by_v = nx, ny
                 else:
                     bx_v, by_v = vx, vy
-                prop_pos = (
-                    prop_pos[0] + (tx * bx_v[0] + ty * by_v[0] + tz * nz[0]) * data_val,
-                    prop_pos[1] + (tx * bx_v[1] + ty * by_v[1] + tz * nz[1]) * data_val,
-                    prop_pos[2] + (tx * bx_v[2] + ty * by_v[2] + tz * nz[2]) * data_val,
-                )
+                ddx = (tx * bx_v[0] + ty * by_v[0] + tz * nz[0]) * data_val
+                ddy = (tx * bx_v[1] + ty * by_v[1] + tz * nz[1]) * data_val
+                ddz = (tx * bx_v[2] + ty * by_v[2] + tz * nz[2]) * data_val
+                prop_pos = (prop_pos[0] + ddx, prop_pos[1] + ddy, prop_pos[2] + ddz)
+                delta_x += ddx
+                delta_y += ddy
+                delta_z += ddz
 
     rot_flat9 = (
         r_base[0][0], r_base[0][1], r_base[0][2],
         r_base[1][0], r_base[1][1], r_base[1][2],
         r_base[2][0], r_base[2][1], r_base[2][2],
     )
-    return prop_pos, rot_flat9
+    return PropPlacement(
+        pos=prop_pos,
+        rot_mat3=rot_flat9,
+        has_explicit_pos=has_explicit_pos,
+        has_explicit_rot=has_explicit_rot,
+        delta_pos=(delta_x, delta_y, delta_z),
+        dyn_rot_mat3=dyn_rot_flat9,
+        node_rotates=dict(node_rotates) if node_rotates else {},
+        node_offsets=dict(node_offsets) if node_offsets else {},
+        node_moves=dict(node_moves) if node_moves else {},
+    )
+
+
+def compute_prop_transform_pure(
+    raw_row: dict[str, Any],
+    modifiers: dict[str, Any],
+    nodes_by_id: dict[str, ResolvedNode],
+    vars_dict: dict[str, Any],
+    components_dict: dict[str, Any],
+    *,
+    node_rotates: dict[int, tuple[float, float, float, float, float, float]] | None = None,
+    node_offsets: dict[int, tuple[float, float, float]] | None = None,
+    node_moves: dict[int, tuple[float, float, float]] | None = None,
+    warnings: list[str] | None = None,
+) -> tuple[tuple[float, float, float], tuple[float, ...]] | None:
+    """Compute BeamNG JBeam prop rest-pose ``(world_pos, rot_mat3_flat9)`` (matches meshs.lua).
+
+    Returns ``None`` when required ref nodes (``idRef:``, ``idX:``, ``idY:``) are missing or degenerate.
+    """
+    pl = compute_prop_placement_pure(
+        raw_row,
+        modifiers,
+        nodes_by_id,
+        vars_dict,
+        components_dict,
+        node_rotates=node_rotates,
+        node_offsets=node_offsets,
+        node_moves=node_moves,
+        warnings=warnings,
+    )
+    if pl is None:
+        return None
+    return pl.pos, pl.rot_mat3
+
+
+def _parse_light_color(raw: Any) -> tuple[float, float, float]:
+    """Parse BeamNG lightColor dict (0-255) or #RRGGBBAA hex string into linear-ish 0..1 RGB (meshs.lua:28-38)."""
+    if isinstance(raw, dict):
+        try:
+            r = float(raw.get("r", 255)) / 255.0
+            g = float(raw.get("g", 255)) / 255.0
+            b = float(raw.get("b", 255)) / 255.0
+            if not (math.isfinite(r) and math.isfinite(g) and math.isfinite(b)):
+                return (1.0, 1.0, 1.0)
+            return (min(max(r, 0.0), 1.0), min(max(g, 0.0), 1.0), min(max(b, 0.0), 1.0))
+        except (TypeError, ValueError, OverflowError):
+            return (1.0, 1.0, 1.0)
+    if isinstance(raw, str):
+        s = raw.strip().lstrip("#")
+        if len(s) >= 6:
+            try:
+                r = int(s[0:2], 16) / 255.0
+                g = int(s[2:4], 16) / 255.0
+                b = int(s[4:6], 16) / 255.0
+                return (r, g, b)
+            except ValueError:
+                pass
+    return (1.0, 1.0, 1.0)
 
 
 def _parse_material_overrides(
@@ -574,8 +750,12 @@ def _parse_single_paint_dict(item: dict[str, Any]) -> PcPaint:
     bc = item.get("baseColor")
     if isinstance(bc, (list, tuple)) and len(bc) >= 3:
         try:
-            rgb = (max(0.0, float(bc[0])), max(0.0, float(bc[1])), max(0.0, float(bc[2])))
-        except (TypeError, ValueError):
+            c0, c1, c2 = float(bc[0]), float(bc[1]), float(bc[2])
+            if math.isfinite(c0) and math.isfinite(c1) and math.isfinite(c2):
+                rgb = (max(0.0, c0), max(0.0, c1), max(0.0, c2))
+            else:
+                rgb = (1.0, 1.0, 1.0)
+        except (TypeError, ValueError, OverflowError):
             rgb = (1.0, 1.0, 1.0)
     else:
         rgb = (1.0, 1.0, 1.0)
@@ -583,7 +763,13 @@ def _parse_single_paint_dict(item: dict[str, Any]) -> PcPaint:
     def _f(key: str, default: float) -> float:
         val = item.get(key)
         if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return max(0.0, min(1.0, float(val)))
+            try:
+                f = float(val)
+            except OverflowError:
+                return default
+            if not math.isfinite(f):
+                return default
+            return max(0.0, min(1.0, f))
         return default
 
     return PcPaint(
@@ -675,6 +861,22 @@ class ResolvedBeam:
 
 
 @dataclass
+class ResolvedLight:
+    kind: str  # "SPOT" or "POINT"
+    func: str
+    part_name: str
+    slot_path: str
+    pos: tuple[float, float, float]
+    rot_mat3: tuple[float, ...]
+    color: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    inner_angle_deg: float = 40.0
+    outer_angle_deg: float = 45.0
+    range_m: float = 10.0
+    brightness: float = 1.0
+    cast_shadows: bool = False
+
+
+@dataclass
 class ResolvedMesh:
     name: str
     kind: str  # "flex" or "prop"
@@ -689,6 +891,7 @@ class ResolvedMesh:
     placement_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     has_placement_transform: bool = False
     prop_rot_mat3: tuple[float, ...] | None = None
+    prop_placement: PropPlacement | None = None
     material_overrides: tuple[tuple[str, str], ...] = ()
     groups: tuple[str, ...] = ()
     needs_placement: bool = False
@@ -704,6 +907,7 @@ class ResolvedConfig:
     main_part: str | None
     parts: list[ResolvedPart] = field(default_factory=list)
     meshes: list[ResolvedMesh] = field(default_factory=list)
+    lights: list[ResolvedLight] = field(default_factory=list)
     skipped_unbound_meshes: list[ResolvedMesh] = field(default_factory=list)
     nodes: list[ResolvedNode] = field(default_factory=list)
     beams: list[ResolvedBeam] = field(default_factory=list)
@@ -961,6 +1165,7 @@ def resolve_config(
 
     used_path_keys: set[str] = set()
     active_parts: dict[str, int] = {}
+    part_cap_hit = False
     walked_parts: list[tuple[PartDef, str, str, str, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
     components: dict[str, Any] = {}
     vars_dict: dict[str, Any] = {}
@@ -977,7 +1182,15 @@ def resolve_config(
         slot_recursion: dict[str, int] | None = None,
         allow_reentry: bool = False,
     ) -> None:
+        nonlocal part_cap_hit
         if not part_name or part_name == "none":
+            return
+        if len(result.parts) >= MAX_RESOLVED_PARTS:
+            if not part_cap_hit:
+                part_cap_hit = True
+                result.warnings.append(
+                    f"Slot tree too large; stopped after {MAX_RESOLVED_PARTS} parts at '{slot_path}'"
+                )
             return
         part = pool.get(part_name)
         if part is None:
@@ -1263,6 +1476,7 @@ def resolve_config(
             sz0 = float(raw_scale.get("z", 1.0)) if raw_scale else 1.0
 
             prop_rot_mat3: tuple[float, ...] | None = None
+            prop_placement: PropPlacement | None = None
             if mref.kind == "flex":
                 final_pos, final_rot = apply_node_transforms_pure(
                     px0, py0, pz0, rx0, ry0, rz0,
@@ -1277,7 +1491,7 @@ def resolve_config(
                     or any(abs(c - 1.0) > 1e-6 for c in final_scale)
                 )
             elif mref.kind == "prop":
-                prop_xf = compute_prop_transform_pure(
+                prop_placement = compute_prop_placement_pure(
                     mref.raw_row if isinstance(mref.raw_row, dict) else {},
                     mref.modifiers if isinstance(mref.modifiers, dict) else {},
                     nodes_by_id,
@@ -1288,8 +1502,9 @@ def resolve_config(
                     node_moves=m_moves,
                     warnings=result.warnings,
                 )
-                if prop_xf is not None:
-                    final_pos, prop_rot_mat3 = prop_xf
+                if prop_placement is not None:
+                    final_pos = prop_placement.pos
+                    prop_rot_mat3 = prop_placement.rot_mat3
                     final_rot = (0.0, 0.0, 0.0)
                     final_scale = (1.0, 1.0, 1.0)
                     has_xform = True
@@ -1369,6 +1584,7 @@ def resolve_config(
                         placement_scale=final_scale,
                         has_placement_transform=has_xform,
                         prop_rot_mat3=prop_rot_mat3,
+                        prop_placement=prop_placement,
                         material_overrides=mat_overrides,
                         groups=m_groups,
                         needs_placement=(non_id or cat == "common"),
@@ -1404,6 +1620,7 @@ def resolve_config(
                     placement_scale=final_scale,
                     has_placement_transform=has_xform,
                     prop_rot_mat3=prop_rot_mat3,
+                    prop_placement=prop_placement,
                     material_overrides=mat_overrides,
                     groups=m_groups,
                     needs_placement=(non_id or cat == "common"),
@@ -1415,6 +1632,65 @@ def resolve_config(
                     result.skipped_unbound_meshes.append(rm_item)
                 else:
                     result.meshes.append(rm_item)
+
+        # Resolve SPOTLIGHT / POINTLIGHT props into ResolvedLight entries (optional import in 1.8)
+        for lref in part.light_props:
+            lmods = lref.modifiers if isinstance(lref.modifiers, dict) else {}
+            if "disable" in lmods and eval_bool_expr(lmods.get("disable"), part_vars, components):
+                continue
+            merged_l = _merge_node_transform_opts(p_nt_opts, lmods) if lmods else p_nt_opts
+            l_rots, l_offs, l_moves, _ = _eval_node_transform_opts(merged_l, part_vars, components, result.warnings)
+            lraw = lref.raw_row if isinstance(lref.raw_row, dict) else {}
+            l_pl = compute_prop_placement_pure(
+                lraw,
+                lmods,
+                nodes_by_id,
+                part_vars,
+                components,
+                node_rotates=l_rots,
+                node_offsets=l_offs,
+                node_moves=l_moves,
+                warnings=result.warnings,
+            )
+            if l_pl is None:
+                continue
+
+            def _ev_light_f(
+                key: str,
+                default: float,
+                _lmods: dict[str, Any] = lmods,
+                _lraw: dict[str, Any] = lraw,
+                _pvars: dict[str, Any] = part_vars,
+            ) -> float:
+                v = _lmods.get(key) if key in _lmods else _lraw.get(key)
+                return _safe_eval_float(v, _pvars, components, result.warnings, default)
+
+            l_kind = "SPOT" if lref.mesh == "SPOTLIGHT" else "POINT"
+            brightness = _ev_light_f("lightBrightness", 1.0)
+            if l_kind == "SPOT" and ("lightIntensityCd" in lmods or "lightIntensityCd" in lraw):
+                brightness = _ev_light_f("lightIntensityCd", 5000.0) / 5000.0
+            elif l_kind == "POINT" and ("lightIntensityLm" in lmods or "lightIntensityLm" in lraw):
+                brightness = (_ev_light_f("lightIntensityLm", 5000.0) / 5000.0) / (4.0 * math.pi)
+            color_raw = lmods.get("lightColor") if "lightColor" in lmods else lraw.get("lightColor")
+            func_raw = lraw.get("func")
+            func_s = func_raw if isinstance(func_raw, str) else ""
+            cast_raw = lmods.get("lightCastShadows") if "lightCastShadows" in lmods else lraw.get("lightCastShadows")
+            result.lights.append(
+                ResolvedLight(
+                    kind=l_kind,
+                    func=func_s,
+                    part_name=part.name,
+                    slot_path=slot_path,
+                    pos=l_pl.pos,
+                    rot_mat3=l_pl.rot_mat3,
+                    color=_parse_light_color(color_raw),
+                    inner_angle_deg=_ev_light_f("lightInnerAngle", 40.0),
+                    outer_angle_deg=_ev_light_f("lightOuterAngle", 45.0),
+                    range_m=_ev_light_f("lightRange", 10.0),
+                    brightness=max(brightness, 0.0),
+                    cast_shadows=bool(cast_raw),
+                )
+            )
 
     result.nodes = list(nodes_by_id.values())
     # Resolve deduplicated JBeam beams between existing resolved nodes (for GPU wireframe overlay)

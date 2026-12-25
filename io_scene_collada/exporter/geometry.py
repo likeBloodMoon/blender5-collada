@@ -664,6 +664,19 @@ class GeometryMixin:
         if ma is not None:
             mat_id = get_material_id(self.id_map, ma)
             attrs.append(("material", mat_id))
+        else:
+            mat_count = max(len(ob.material_slots), len(mesh.materials))
+            if mat_count > 1:
+                has_other = any(
+                    (mesh.materials[i] if i < len(mesh.materials) else None) is not None
+                    or (ob.material_slots[i].material if i < len(ob.material_slots) else None) is not None
+                    for i in range(mat_count)
+                )
+                if has_other:
+                    self.warnings.append(
+                        f"Mesh '{ob.name}': {int(len(sel_vcounts))} face(s) reference empty material slot "
+                        f"{material_index}; empty slots are omitted in COLLADA and may be reassigned on import"
+                    )
         attrs.append(("count", fmt_int(len(sel_vcounts))))
 
         self.sw.open_element(prim_tag, attrs)

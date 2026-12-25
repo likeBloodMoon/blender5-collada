@@ -242,9 +242,8 @@ print("  PASS B5_non_list_flexbody_group_no_crash")
 
 
 # ---------------------------------------------------------------------------
-# B6: Prop stays at its .dae position under "Needs placement" (PLACE_PROPS=False)
+# B6: Prop placement respects PLACE_PROPS (1.8 enables placement while preserving in-place .dae coords)
 # ---------------------------------------------------------------------------
-assert picker.PLACE_PROPS is False, "Expected PLACE_PROPS to be False for 1.7"
 reset()
 b6_jbeam = json.dumps({
     "b6_main": {
@@ -274,12 +273,16 @@ ok_b6, _s6, warns_b6, errs_b6 = execute_beamng_import(
 assert ok_b6 and not errs_b6, (errs_b6, warns_b6)
 bpy.context.view_layer.update()
 ob_pulley = bpy.data.objects["b6_pulley"]
-assert not ob_pulley.get("beamng_placed")
 assert (ob_pulley.matrix_world.translation - Vector((-0.15, -1.74, 0.85))).length < 1e-4, ob_pulley.matrix_world.translation
 root_b6 = next(c for c in bpy.data.collections if c.get("beamng_vehicle") == "b6_veh")
 np_b6 = next((c for c in root_b6.children if c.name == "Needs placement"), None)
-assert np_b6 is not None and ob_pulley in list(np_b6.all_objects)
-print("  PASS B6_prop_stays_in_needs_placement")
+if picker.PLACE_PROPS:
+    assert ob_pulley.get("beamng_placed") is True
+    assert np_b6 is None or ob_pulley not in list(np_b6.all_objects)
+else:
+    assert not ob_pulley.get("beamng_placed")
+    assert np_b6 is not None and ob_pulley in list(np_b6.all_objects)
+print("  PASS B6_prop_preserves_inplace_position")
 
 
 # ---------------------------------------------------------------------------

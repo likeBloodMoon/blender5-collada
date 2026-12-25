@@ -18,6 +18,7 @@ from __future__ import annotations
 import csv
 import importlib.util
 import os
+import struct
 import sys
 import time
 import zipfile
@@ -48,6 +49,23 @@ def _load_cdae_reader():
     return sys.modules["io_scene_collada.cdae.reader"]
 
 
+def _detect_unsupported_cdae_header(reader_mod, raw: bytes) -> tuple[int, int] | None:
+    """Return (shape_version, exporter_version) iff raw has a valid .cdae header with version != 31."""
+    if len(raw) < 8:
+        return None
+    if reader_mod._detect_non_cdae_reason(raw) is not None:
+        return None
+    version_val, _header_size = struct.unpack_from("<II", raw, 0)
+    shape_version = version_val & 0xFF
+    reserved_byte = (version_val >> 8) & 0xFF
+    exporter_version = version_val >> 16
+    if reserved_byte != 0 or shape_version == 0 or shape_version > 40:
+        return None
+    if shape_version == reader_mod.SUPPORTED_CDAE_VERSION:
+        return None
+    return shape_version, exporter_version
+
+
 def _parse_one(reader_mod, source_label: str, raw: bytes) -> dict:
     t0 = time.perf_counter()
     row = {
@@ -70,6 +88,7 @@ def _parse_one(reader_mod, source_label: str, raw: bytes) -> dict:
         "num_sequences": 0,
         "num_materials": 0,
         "warnings": 0,
+        "unsupported_version": "",
         "error": "",
     }
     try:
@@ -102,7 +121,12 @@ def _parse_one(reader_mod, source_label: str, raw: bytes) -> dict:
                 if len(m.encoded_norms) > 0:
                     row["encoded_norms_meshes"] += 1
     except Exception as exc:
-        row["error"] = f"{type(exc).__name__}: {exc}"
+        unsup = _detect_unsupported_cdae_header(reader_mod, raw)
+        if unsup is not None:
+            row["version"], row["exporter_version"] = unsup
+            row["unsupported_version"] = unsup[0]
+        else:
+            row["error"] = f"{type(exc).__name__}: {exc}"
     row["parse_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     return row
 
@@ -189,6 +213,7 @@ def main() -> int:
         "num_sequences",
         "num_materials",
         "warnings",
+        "unsupported_version",
         "error",
     ]
     with open(out_csv, "w", newline="", encoding="utf-8") as f:
@@ -198,6 +223,11 @@ def main() -> int:
             writer.writerow({k: r.get(k, "") for k in fieldnames})
 
     errors = [r for r in rows if r.get("error")]
+    unsupported = [r for r in rows if r.get("unsupported_version") != ""]
+    vehicle_unsupported = [
+        r for r in unsupported
+        if "content/vehicles/" in str(r.get("source", "")).replace("\\", "/").lower()
+    ]
     skins = [r for r in rows if r.get("type_1_skin", 0) > 0]
     sorted_m = [r for r in rows if r.get("type_3_sorted", 0) > 0]
     parents = [r for r in rows if r.get("parent_mesh_ge_0", 0) > 0]
@@ -207,11 +237,20 @@ def main() -> int:
     print(f"\nScanned {zip_count} zips, parsed {len(rows)} .cdae files in {total_s:.2f}s")
     print(f"CSV report written to: {out_csv}")
     print(f"  Parse errors:       {len(errors)}")
+    print(f"  Unsupported version:{len(unsupported)} (under content/vehicles: {len(vehicle_unsupported)})")
     print(f"  SkinMesh (type=1):  {len(skins)} files")
     print(f"  SortedMesh (type=3):{len(sorted_m)} files")
     print(f"  parentMesh >= 0:    {len(parents)} files")
     print(f"  sequences > 0:      {len(seqs)} files")
     print(f"  encodedNorms > 0:   {len(enc)} files")
+
+    if unsupported:
+        print(f"\nUnsupported .cdae versions ({len(unsupported)}):")
+        for r in unsupported:
+            print(
+                f"  {r['source']} | version={r['unsupported_version']} "
+                f"exporter={r.get('exporter_version', '')}"
+            )
 
     for title, subset in (
         ("Sample SkinMesh files", skins),
@@ -230,7 +269,7 @@ def main() -> int:
                     f"enc={r.get('encoded_norms_meshes',0)} err={r.get('error','')}"
                 )
 
-    return 1 if errors else 0
+    return 1 if (errors or vehicle_unsupported) else 0
 
 
 if __name__ == "__main__":

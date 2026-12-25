@@ -17,9 +17,9 @@ https://github.com/user-attachments/assets/49f6d55f-81a5-47ed-aedf-721308c2df74
 
 <sub>ETK800 imported from etk800.zip with the 854_190d_A config. Renders: EEVEE.</sub>
 
-<img src="docs/images/beamng_covet_pbr.jpg" alt="BeamNG Covet imported from covet.zip in Blender" width="820">
+<img src="docs/images/beamng_ardente.jpg" alt="BeamNG Cherrier Ardente imported from vivace.zip in Blender" width="820">
 
-<sub>Covet DXi_M imported straight from the game's <code>covet.zip</code>: factory paint, layered materials, glass and lights (BeamNG Full PBR, 1.5.6). Rendered in EEVEE.</sub>
+<sub>Cherrier Ardente S 310 DCT imported straight from the game's <code>vivace.zip</code>: factory paint, wheels, glass and interior (1.8.0). Studio, lighting and number plate added for the render. Rendered in Cycles.</sub>
 
 [Install](#install) · [Features](#features) · [Benchmarks](#benchmarks-and-tests) · [BeamNG](#beamng-drive) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
@@ -27,13 +27,13 @@ https://github.com/user-attachments/assets/49f6d55f-81a5-47ed-aedf-721308c2df74
 
 Blender 5.0 removed the built-in COLLADA (`.dae`) importer and exporter. That broke game modding and engine pipelines that still run on `.dae`: BeamNG.drive, Second Life and OpenSim, Torque3D, Amnesia and others.
 
-This extension is a full port of Blender 4.5.1's Collada I/O to Python, with the same `wm.collada_import` / `wm.collada_export` operators and options, so old scripts keep working. It also fixes bugs from the original and writes `.dae` files about half the size. For BeamNG.drive it reads and writes `.cdae` and can import a whole vehicle config straight from the game's zips.
+This extension is a full port of Blender 4.5.1's Collada I/O to Python, with the same `wm.collada_import` / `wm.collada_export` operators and options, so old scripts keep working. It also fixes bugs from the original and writes `.dae` files typically about a third smaller, and up to half on meshes with vertex colors or several UV maps. For BeamNG.drive it reads and writes `.cdae` and can import a whole vehicle config straight from the game's zips.
 
 | | Blender 4.5.1 built-in | **This add-on (1.6.0)** |
 | --- | :---: | :---: |
 | Works in Blender 5.0 / 5.1 / 5.2 / 5.3 | ✗ | ✓ |
 | Same operators and options as 4.5.1 | ✓ | ✓ |
-| `.dae` file size (2M-triangle mesh) | 274 MB | **130 MB** |
+| `.dae` file size (2M-triangle mesh, flat grid, best case) | 274 MB | **130 MB** |
 | Export time (2M-triangle mesh, pure Python) | 3.2 s | 4.8 s |
 | Import time (5,000 objects) | 6.1 s | **3.4 s** |
 | Keeps custom normals through triangulation | ✗ | ✓ |
@@ -43,13 +43,13 @@ This extension is a full port of Blender 4.5.1's Collada I/O to Python, with the
 
 ## Install
 
-1. Download `collada_io-1.7.0.zip` from [Releases](https://github.com/likeBloodMoon/blender5-collada/releases/latest) (pure Python — works on Windows, Linux, and macOS).
+1. Download `collada_io-1.8.0.zip` from [Releases](https://github.com/likeBloodMoon/blender5-collada/releases/latest) (pure Python — works on Windows, Linux, and macOS).
 2. Drag the `.zip` into Blender, or go to **Edit → Preferences → Get Extensions → ⌄ → Install from Disk…**
 3. **Restart Blender after updating.** Blender keeps the old add-on code loaded until it restarts.
 
 ```bash
 # or from the command line
-blender --command extension install-file -r user_default -e collada_io-1.7.0.zip
+blender --command extension install-file -r user_default -e collada_io-1.8.0.zip
 ```
 
 Every release has a `SHA256SUMS.txt` to verify the download.
@@ -91,7 +91,7 @@ Every release has a `SHA256SUMS.txt` to verify the download.
 - Import: static and skinned meshes, LODs, collision meshes, node hierarchy, exact game normals
 - Three normal modes: exact game normals, sharp edges, or raw GPU vertices
 - Export `[Experimental]`: static meshes, optional Zstandard compression
-- Reads all 6,319 `.cdae` files shipped with BeamNG.drive 0.40.6 with 0 errors
+- Reads all 7,165 v31 `.cdae` files shipped with BeamNG.drive 0.41.0 with 0 errors (2 legacy v26 files in `autotest.zip` are skipped as unsupported)
 
 </td>
 <td width="50%" valign="top">
@@ -119,13 +119,13 @@ Measured on 29 Nov 2026: add-on **1.6.0 (pure Python)** on Blender 5.3.0 against
 | `.dae` size, 1M-triangle grid | **64 MB** | 134 MB |
 | Export, 2M-triangle grid | 4.7 s | 3.1 s |
 | Import, 2M-triangle grid | 9.9 s | 5.1 s |
-| `.dae` size, 2M-triangle grid | **130 MB** | 274 MB |
+| `.dae` size, 2M-triangle grid (flat grid, best case) | **130 MB** | 274 MB |
 | Export, skinned 100k tris (64 bones) | 0.5 s | 0.2 s |
 | Import, skinned 100k tris (64 bones) | 0.6 s | 0.3 s |
 | Export, 5,000 separate objects | 1.6 s | 0.4 s |
 | Import, 5,000 separate objects | **3.7 s** | 5.7 s |
 
-Files are about half the size because repeated UVs and colors are written once instead of once per corner. Even in 100% pure Python (no compiled binaries), streaming XML writes and vectorized NumPy formatting keep large-mesh export within ~1.5× of Blender 4.5.1's C++ exporter, and importing thousands of separate objects is faster than 4.5.1.
+Files are typically about a third smaller, and up to half on meshes with vertex colors or several UV maps, because repeated UVs and colors are written once instead of once per corner. Even in 100% pure Python (no compiled binaries), streaming XML writes and vectorized NumPy formatting keep large-mesh export within ~1.5× of Blender 4.5.1's C++ exporter, and importing thousands of separate objects is faster than 4.5.1.
 
 Exporting thousands of separate objects got a lot faster in 1.5.4:
 
@@ -137,7 +137,7 @@ Exporting thousands of separate objects got a lot faster in 1.5.4:
 
 ### Accuracy
 
-Each test scene is built in Blender, exported, imported again and compared corner by corner (64 round-trip cases; a core set also runs in CI):
+Each test scene is built in Blender, exported, imported again and compared corner by corner (33 round-trip checks; a core set also runs in CI):
 
 | What is checked | Covered |
 | --- | --- |
@@ -159,7 +159,7 @@ On every push, the legacy layout (`deduplicate_attributes=False`) is checked aga
 | Import option combinations | 567 | 0 failures |
 | Hostile files: XXE, billion laughs, zip bomb, zip-slip | | refused, or nothing written outside the import |
 | Malformed and truncated files | | clean error message, no crash |
-| BeamNG game `.cdae` files | 6,319 | 0 parse errors |
+| BeamNG game `.cdae` files (0.41.0) | 7,167 (7,165 v31 + 2 v26) | 0 parse errors (2 legacy v26 in `autotest.zip` cleanly refused) |
 | CI on every push | Blender 5.0.1 + 5.3.0 | 4.5.1 parity, deep verification, accuracy gate, fuzzing, archive tests |
 
 ## Usage
@@ -194,6 +194,14 @@ Game meshes often come in with missed creases and stray sharp edges from roundin
 
 ## BeamNG.drive
 
+<div align="center">
+
+<img src="docs/images/beamng_ardente_engine.jpg" alt="Ardente engine bay after import" width="820">
+
+<sub>The same import with the hood opened by hand: engine, battery and cooling parts come in with the config.</sub>
+
+</div>
+
 Open a vehicle `.zip` (for example `content\vehicles\etk800.zip`) and the **Import BeamNG Archive** dialog lists its `.pc` configs. Pick one and choose what to import:
 
 | Parts mode | What you get |
@@ -202,7 +210,7 @@ Open a vehicle `.zip` (for example `content\vehicles\etk800.zip`) and the **Impo
 | Config + other parts hidden | everything, with unused parts in excluded collections |
 | Everything | every mesh in the archive |
 
-Textures come from every `*.materials.json` in the car's zip and in `common.zip`. In testing, the ETK800 got 17 of 17 color textures and the Covet 34 of 34. With **1.7**, flexbodies are placed in their in-game positions (`pos`/`rot`/`scale`, mirrored `nodeOffset`, `materialOverride`, and linked duplicates for repeated parts such as left/right wheels, tires, hubs, and brakes), while JBeam **props** (steering wheels, pedals, needles, shifters) still keep their `.dae` position under **Needs placement** until 1.8. With **Full PBR**, the car also gets its factory paint, ambient occlusion, clearcoat, layered trim and see-through glass, and headlights and indicators use their real light materials.
+Textures come from every `*.materials.json` in the car's zip and in `common.zip`. In testing, the ETK800 got 17 of 17 color textures and the Covet 34 of 34. With **1.7**, flexbodies are placed in their in-game positions (`pos`/`rot`/`scale`, mirrored `nodeOffset`, `materialOverride`, and linked duplicates for repeated parts such as left/right wheels, tires, hubs, and brakes). With **1.8**, JBeam **props** (steering wheels, pedals, needles, shifters) are placed in their rest-pose in-game positions too (only props with missing or degenerate reference nodes fall back to **Needs placement**), and optional **light props** (`SPOTLIGHT`/`POINTLIGHT`) can be enabled via **Import Light Props**. With **Full PBR**, the car also gets its factory paint, ambient occlusion, clearcoat, layered trim and see-through glass, and headlights and indicators use their real light materials.
 
 <details>
 <summary><b>.cdae details and verification</b></summary>
@@ -217,7 +225,7 @@ Textures come from every `*.materials.json` in the car's zip and in `common.zip`
   - Unmerged: raw GPU vertices, for debugging.
 - Export `[Experimental]`: static meshes only, not yet confirmed in-game. BeamNG rebuilds `.cdae` from `.dae` on first load anyway, so `.dae` is still the recommended export for mods.
 - Verification:
-  - All 6,319 v31 files from BeamNG.drive 0.40.6 parsed with 0 errors (172 archives in 16 s, read-only).
+  - All 7,165 v31 files from BeamNG.drive 0.41.0 parsed with 0 errors (7,167 total across 176 archives in 17.9 s, read-only; 2 legacy v26 files in `autotest.zip` cleanly refused as unsupported).
   - Paired `.dae` vs `.cdae` on 396 objects: 0 m position error, max 0.04° rotation error (`Quat16`), exact UVs, ≤ 1/255 color difference, 100% material match.
   - Export round trip on the same 396 objects: 0 difference on every shape value, bounds, UVs and materials.
   - Game files are never committed. CI uses synthetic files only. See [`docs/cdae_format.md`](docs/cdae_format.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
@@ -228,7 +236,8 @@ Textures come from every `*.materials.json` in the car's zip and in `common.zip`
 
 | Version | Focus |
 | --- | --- |
-| 1.8 to 2.0 | JBeam prop placement (steering wheels, gauges, needles, pedals), v1.5 material JSON export, Roles-style static-prop export |
+| 1.9 | Vehicle report & BeamNG Check v2, v1.5 material JSON export, Roles-style static-prop export |
+| 2.0 | One-click vehicle import (drop Experimental label), full vanilla-vehicle regression scan, refreshed benchmarks |
 
 The full plan is in [ROADMAP.md](ROADMAP.md). For common BeamNG/Blender issues see [`docs/troubleshooting.md`](docs/troubleshooting.md), and for full speed/accuracy numbers see [`docs/benchmarks.md`](docs/benchmarks.md).
 

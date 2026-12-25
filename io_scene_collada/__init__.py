@@ -33,6 +33,7 @@ from .beamng.picker import execute_beamng_import, register_picker, unregister_pi
 from .beamng.skins_ui import register_skins_ui, unregister_skins_ui
 from .beamng.tools_ui import register_tools_ui, unregister_tools_ui
 from .beamng.source import (
+    clear_detect_cache,
     clear_source_cache,
     detect_beamng_install,
     load_vehicle_source,
@@ -46,7 +47,7 @@ from .export_collada import DocumentExporter, ExportSettings
 from .import_collada import DocumentImporter, ImportSettings
 
 # Public add-on integration API version (checked by external add-ons such as Parts Configurator)
-API_VERSION: tuple[int, int, int] = (1, 7, 0)
+API_VERSION: tuple[int, int, int] = (1, 8, 0)
 
 
 _AXIS_ITEMS = (
@@ -746,22 +747,46 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
         default=False,
     )
 
+    legacy_decomposed_order: BoolProperty(
+        name="Legacy Decomposed (4.5.1)",
+        description=(
+            "Interpret decomposed <scale>/<rotate>/<translate> node transforms in Blender 4.5.1 order "
+            "when <scale> appears before <translate>"
+        ),
+        default=False,
+    )
+
+    beamng_import_lights: BoolProperty(
+        name="Import BeamNG Light Props",
+        description="Create Blender Spot/Point lights for JBeam SPOTLIGHT/POINTLIGHT props (scripted imports)",
+        default=False,
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
+
     def draw(self, context):
         layout = self.layout
-        layout.use_property_split = True
+        layout.use_property_split = False
         layout.use_property_decorate = False
 
         box = layout.box()
         box.label(text="Import Data Options", icon="MESH_DATA")
-        box.prop(self, "import_units")
-        box.prop(self, "custom_normals")
+        col = box.column(align=False)
+        col.prop(self, "import_units")
+        col.prop(self, "custom_normals")
         if self.custom_normals and not self.sharp_edges_from_normals:
-            box.prop(self, "fast_exact_normals")
-        box.prop(self, "sharp_edges_from_normals")
+            col.prop(self, "fast_exact_normals")
+        col.prop(self, "sharp_edges_from_normals")
         if self.sharp_edges_from_normals:
-            box.prop(self, "sharp_angle_threshold")
-        box.prop(self, "double_sided_faces")
-        box.prop(self, "archive_mode")
+            sub = col.column(align=True)
+            sub.label(text="Sharp Threshold")
+            sub.prop(self, "sharp_angle_threshold", text="")
+        sub = col.column(align=True)
+        sub.label(text="Double-Sided Faces")
+        sub.prop(self, "double_sided_faces", text="")
+        col.prop(self, "legacy_decomposed_order")
+        sub = col.column(align=True)
+        sub.label(text="Archive Models")
+        sub.prop(self, "archive_mode", text="")
 
         box = layout.box()
         box.label(text="Armature Options", icon="ARMATURE_DATA")
@@ -769,7 +794,9 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
         col.prop(self, "fix_orientation")
         col.prop(self, "find_chains")
         col.prop(self, "auto_connect")
-        col.prop(self, "min_chain_length")
+        sub = col.column(align=True)
+        sub.label(text="Minimum Chain Length")
+        sub.prop(self, "min_chain_length", text="")
 
         box = layout.box()
         box.prop(self, "keep_bind_info")
@@ -813,6 +840,12 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
                         sharp_edges_from_normals=self.sharp_edges_from_normals,
                         sharp_angle_threshold=self.sharp_angle_threshold,
                         double_sided_faces=self.double_sided_faces,
+                        fix_orientation=self.fix_orientation,
+                        find_chains=self.find_chains,
+                        auto_connect=self.auto_connect,
+                        min_chain_length=self.min_chain_length,
+                        keep_bind_info=self.keep_bind_info,
+                        legacy_decomposed_order=self.legacy_decomposed_order,
                     )
             except Exception as exc:
                 self.report(
@@ -834,6 +867,7 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
             fix_orientation=self.fix_orientation,
             min_chain_length=self.min_chain_length,
             keep_bind_info=self.keep_bind_info,
+            legacy_decomposed_order=self.legacy_decomposed_order,
         )
 
         # Scripted BeamNG config or explicit archive_models / spread_out path
@@ -848,6 +882,7 @@ class WM_OT_collada_import(bpy.types.Operator, ImportHelper):
                 use_common=self.use_common,
                 spread_out=self.spread_out,
                 beamng_materials=self.beamng_materials,
+                beamng_import_lights=self.beamng_import_lights,
                 beamng_lights=self.beamng_lights,
                 beamng_skin=self.beamng_skin,
                 base_dae_settings=settings,
@@ -1253,7 +1288,8 @@ class IO_FH_collada(bpy.types.FileHandler):
     bl_label = "Collada"
     bl_import_operator = "wm.collada_import"
     bl_export_operator = "wm.collada_export"
-    bl_file_extensions = ".dae;.zae;.kmz;.zip"
+    # Keep .zip in File -> Import dialog only so unrelated zips dropped on Blender aren't hijacked (#93)
+    bl_file_extensions = ".dae;.zae;.kmz"
 
     @classmethod
     def poll_drop(cls, context):
@@ -1297,6 +1333,7 @@ def _sync_preferences(prefs) -> None:
 def _on_preferences_update(self, _context) -> None:
     # A named function, not a lambda: with postponed annotations Blender evaluates the property
     # definition from a string, and a lambda created there cannot see this module's globals.
+    clear_detect_cache()
     _sync_preferences(self)
 
 

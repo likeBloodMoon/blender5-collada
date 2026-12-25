@@ -19,7 +19,7 @@ All numbers below were measured on **29 Nov 2026** on **Windows 11 x64 (12 logic
 
 ## `.cdae` (v31) throughput and accuracy
 
-- **Corpus scan:** All 6,319 v31 `.cdae` files from BeamNG.drive 0.40.6 parsed in **16 s** with **0 errors**.
+- **Corpus scan:** All 7,165 v31 `.cdae` files from BeamNG.drive 0.41.0 parsed in **17.9 s** with **0 errors** (7,167 total across 176 archives; 2 legacy v26 files in `autotest.zip` cleanly refused as unsupported).
 - **Normal accuracy:** `0.0000°` median and `0.0000°` p99 error across 1,098,870 corners against BeamNG's paired `.dae` geometry.
 - **Dense `.cdae` import (`midtruck.cdae`, 280,787 tris):** `1.62 s` (Exact) / `1.55 s` (Sharp).
 
@@ -28,7 +28,7 @@ All numbers below were measured on **29 Nov 2026** on **Windows 11 x64 (12 logic
 Every push runs:
 - **19/19** export structural/float byte-parity checks against Blender 4.5.1 LTS (`deduplicate_attributes=False`, max float delta `≤ 1e-5`).
 - **9/9** import parity checks + **33/33** deep cross-version & full-cycle round-trip checks.
-- **64** corner-by-corner round-trip accuracy cases (`tests/test_accuracy_roundtrip.py`).
+- **33** corner-by-corner round-trip accuracy checks (11 self-checks, 11 `.dae`, 11 `.cdae`) (`tests/test_accuracy_roundtrip.py`).
 - **200** fuzz iterations + malformed `.dae`, archive security, `.cdae`, and BeamNG config suites.
 
 ## Reproducing locally
